@@ -2,7 +2,25 @@
 
 An OBS plugin for Linux that hosts the local SmartCam WebSocket endpoint used by Lovense Cam's Video Feedback browser source. It connects the browser extension directly to OBS on loopback and relays SmartCam state to the Video Feedback renderer.
 
+Since v1.1.0 it also hosts the **Lovense Connect-PC emulation** (`127.0.0.1:20010`) with a direct **BLE toy** connection through the system Bluetooth adapter — the same protocol the official Lovense Connect desktop app speaks. The Cam extension sees and controls a real toy (Toy Status card, tips, control link) with no Lovense dongle, app, or cloud.
+
 The plugin does not include or replace Lovense's browser-source interface. It does not create OBS scenes or sources, connect to Lovense cloud services, or run a separate bridge process. Keep the existing Lovense Video Feedback browser source and extension; its local page URL must use port `11000`.
+
+## What it hosts
+
+| Port | Purpose |
+|---|---|
+| `127.0.0.1:11000/smartcam/ws` | SmartCam relay between the extension (cam side) and the Video Feedback renderer (smart side) |
+| `127.0.0.1:20010` | Connect-PC emulation: `/GetToys`, `/usbList`, `/Vibrate` (HTTP) + `/ws` (control-link commands) |
+| BLE (`hci0` via BlueZ/SimpleBLE) | Lovense GATT profile: `DeviceType;`, `Battery;`, `Vibrate:0-20;` |
+
+Toy behavior: discovery by advertised name prefix `LVS-`, reconnect loop, 20 s battery keepalive, and stale-link reclaim (`bluetoothctl disconnect` + rescan) when the toy is powered but not advertising. Control-link sliders emit ~30 commands/s; writes are coalesced to one BLE write per ~120 ms.
+
+Only `Vibrate` is mapped (Diamo-class toys); rotate/air/preset endpoints are acked and ignored. One toy at a time.
+
+OBS log lines to look for: `[Lovense endpoint] listening on 127.0.0.1:11000/...`, `[Lovense toys] Connect-PC endpoint listening on 127.0.0.1:20010`, `[Lovense toys] connected to LVS-... toy_id ...`.
+
+If port 20010 is taken (e.g. by the older `lovense-pc-connect.service`), the SmartCam endpoint still works and the toy module logs a bind failure and stays down.
 
 > [!tldr]
 > In human terms: the local endpoint Lovense could've provided years ago, with an installer that mostly works.
@@ -15,8 +33,10 @@ The installer builds from source and installs to the current user's OBS plugin d
 On Arch Linux, install the build and development packages:
 
 ```sh
-sudo pacman -S --needed base-devel cmake obs-studio openssl boost websocketpp nlohmann-json
+sudo pacman -S --needed base-devel cmake obs-studio openssl boost websocketpp nlohmann-json dbus git
 ```
+
+SimpleBLE (BSD-3, pinned v1.4.0) is fetched automatically by CMake at configure time; the toy module additionally needs the `dbus` runtime package and a Bluetooth adapter (`hci0`).
 
 > [!info]
 > These packages provide the compiler, OBS development files, and protocol libraries needed to build the plugin.

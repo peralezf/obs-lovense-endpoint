@@ -1,0 +1,163 @@
+#include "connect_server.hpp"
+
+#include <obs-module.h>
+
+#include <websocketpp/config/asio_no_tls.hpp>
+#include <websocketpp/server.hpp>
+
+#include "connect_protocol.hpp"
+
+namespace lovense {
+namespace connectpc {
+
+struct ConnectServer::Impl {
+	using endpoint_type = websocketpp::server<websocketpp::config::asio>;
+
+	endpoint_type endpoint;
+	ToyControl *toy = nullptr;
+};
+
+ConnectServer::ConnectServer() : impl_(new Impl)
+{
+	impl_->endpoint.init_asio();
+	impl_->endpoint.set_reuse_addr(true);
+	impl_->endpoint.clear_access_channels(websocketpp::log::alevel::all);
+	impl_->endpoint.clear_error_channels(websocketpp::log::elevel::all);
+}
+
+ConnectServer::~ConnectServer()
+{
+	stop();
+}
+
+void ConnectServer::set_toy(ToyControl *toy)
+{
+	impl_->toy = toy;
+}
+
+bool ConnectServer::start()
+{
+	if (running_.exchange(true))
+		return true;
+	ToyControl *toy = impl_->toy;
+
+	impl_->endpoint.set_http_handler(
+		[this, toy](websocketpp::connection_hdl hdl) {
+			try {
+				auto con =
+					impl_->endpoint.get_con_from_hdl(hdl);
+				std::string upgrade = con->get_request().get_header(
+					"Upgrade");
+				for (char &c : upgrade)
+					c = static_cast<char>(
+						std::tolower(
+							static_cast<unsigned char>(
+								c)));
+				if (upgrade.find("websocket") !=
+				    std::string::npos)
+					return; // let the WS handshake proceed
+				std::string body;
+				int status = handle_request(
+					con->get_request().get_method(),
+					con->get_resource(), toy,
+					[](const std::string &message) {
+						blog(LOG_WARNING,
+						     "[Lovense toys] %s",
+						     message.c_str());
+					},
+					body);
+				con->set_status(
+					websocketpp::http::status_code::value(
+						status));
+				con->set_body(body);
+				// The extension fetches from
+				// https://extension.lovense.com, so CORS
+				// headers are required on every reply.
+				con->append_header("Content-Type",
+						   "application/json");
+				con->append_header("Access-Control-Allow-Origin",
+						   "*");
+				con->append_header("Access-Control-Allow-Headers",
+						   "*");
+				con->append_header("Access-Control-Allow-Methods",
+						   "GET,POST,OPTIONS");
+			} catch (const std::exception &e) {
+				blog(LOG_WARNING,
+				     "[Lovense toys] http handler error: %s",
+				     e.what());
+			}
+		});
+
+	impl_->endpoint.set_message_handler(
+		[toy](websocketpp::connection_hdl,
+		      Impl::endpoint_type::message_ptr msg) {
+			if (msg->get_opcode() !=
+			    websocketpp::frame::opcode::text)
+				return;
+			for (const auto &cmd :
+			     parse_ws_command(msg->get_payload())) {
+				if (!toy)
+					continue;
+				std::string id = toy->toy_id();
+				if (!id.empty()) {
+					std::string target = cmd.first;
+					for (char &c : target)
+						c = static_cast<char>(
+							std::tolower(
+								static_cast<unsigned char>(
+									c)));
+					if (target != id)
+						continue;
+				}
+				blog(LOG_DEBUG,
+				     "[Lovense toys] control level %d",
+				     cmd.second);
+				toy->set_level(cmd.second);
+			}
+		});
+
+	try {
+		impl_->endpoint.listen(
+			websocketpp::lib::asio::ip::tcp::endpoint(
+				websocketpp::lib::asio::ip::address_v4::loopback(),
+				port_));
+	} catch (const std::exception &e) {
+		blog(LOG_ERROR,
+		     "[Lovense toys] bind failed on 127.0.0.1:%d: %s"
+		     " (is lovense-pc-connect.service still running?)",
+		     port_, e.what());
+		running_ = false;
+		return false;
+	}
+
+	worker_ = std::thread([this] {
+		try {
+			impl_->endpoint.start_accept();
+			impl_->endpoint.run();
+		} catch (...) {
+		}
+	});
+	blog(LOG_INFO,
+	     "[Lovense toys] Connect-PC endpoint listening on 127.0.0.1:%d",
+	     port_);
+	return true;
+}
+
+void ConnectServer::stop()
+{
+	if (!running_.exchange(false))
+		return;
+	try {
+		impl_->endpoint.stop_listening();
+	} catch (...) {
+	}
+	try {
+		impl_->endpoint.stop();
+	} catch (...) {
+	}
+	if (worker_.joinable())
+		worker_.join();
+}
+
+} // namespace connectpc
+} // namespace lovense

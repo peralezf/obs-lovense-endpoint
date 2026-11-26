@@ -1,6 +1,8 @@
 #include <obs-module.h>
 
+#include "connect_server.hpp"
 #include "smart_server.hpp"
+#include "toy_ble.hpp"
 
 #include <memory>
 #include <string>
@@ -75,6 +77,8 @@ protected:
 };
 
 std::unique_ptr<EndpointServer> g_endpoint;
+std::unique_ptr<toy::ToyManager> g_toys;
+std::unique_ptr<connectpc::ConnectServer> g_connectpc;
 } // namespace
 
 bool obs_module_load(void)
@@ -92,6 +96,20 @@ bool obs_module_load(void)
 		endpoint->initialize(config);
 		endpoint->start();
 		g_endpoint = std::move(endpoint);
+
+		// Lovense Connect-PC emulation + BLE toy (replaces the
+		// lovense-pc-connect python service).
+		g_toys = std::make_unique<toy::ToyManager>();
+		g_connectpc = std::make_unique<connectpc::ConnectServer>();
+		g_connectpc->set_toy(g_toys.get());
+		if (!g_connectpc->start()) {
+			// Port 20010 taken (python service still up): the
+			// SmartCam endpoint keeps working; toys stay down.
+			g_connectpc.reset();
+			g_toys.reset();
+		} else {
+			g_toys->start();
+		}
 		return true;
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[Lovense endpoint] module startup failed: %s",
@@ -102,6 +120,14 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	if (g_connectpc) {
+		g_connectpc->stop();
+		g_connectpc.reset();
+	}
+	if (g_toys) {
+		g_toys->stop();
+		g_toys.reset();
+	}
 	if (g_endpoint) {
 		g_endpoint->shutdown();
 		g_endpoint.reset();

@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.16)
-project(obs-lovense-endpoint VERSION 1.0.0 LANGUAGES C CXX)
+cmake_minimum_required(VERSION 3.21)
+project(obs-lovense-endpoint VERSION 1.1.0 LANGUAGES C CXX)
 
 if(POLICY CMP0167)
   cmake_policy(SET CMP0167 NEW)
@@ -23,6 +23,18 @@ if(NOT NLOHMANN_JSON_INCLUDE_DIR)
   message(FATAL_ERROR "nlohmann-json headers were not found")
 endif()
 
+include(FetchContent)
+# SimpleBLE (BSD-3) — BlueZ (today) / WinRT (future Windows builds) BLE used
+# by the Connect-PC toy module. Pinned; override with -DSIMPLEBLE_TAG=.
+set(SIMPLEBLE_TAG "v1.4.0" CACHE STRING "SimpleBLE version to vendor")
+FetchContent_Declare(simpleble
+  GIT_REPOSITORY https://github.com/SimpleBLE/SimpleBLE.git
+  GIT_TAG ${SIMPLEBLE_TAG}
+  SOURCE_SUBDIR simpleble
+)
+set(SIMPLEBLE_INSTALL OFF)
+FetchContent_MakeAvailable(simpleble)
+
 add_library(smartcam-core STATIC
   src/smart_server.cpp
   src/lovense_websocket_common.cpp
@@ -35,12 +47,37 @@ target_link_libraries(smartcam-core
   PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads
 )
 
-add_library(obs-lovense-endpoint MODULE src/endpoint.cpp)
-target_link_libraries(obs-lovense-endpoint PRIVATE smartcam-core OBS::libobs)
+# Connect-PC protocol logic: OBS-free so tests link it alone.
+add_library(connect-protocol STATIC
+  src/connect_protocol.cpp
+)
+target_include_directories(connect-protocol
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+  PRIVATE ${NLOHMANN_JSON_INCLUDE_DIR}
+)
+target_link_libraries(connect-protocol PUBLIC Threads::Threads)
+
+add_library(obs-lovense-endpoint MODULE
+  src/endpoint.cpp
+  src/connect_server.cpp
+  src/toy_ble.cpp
+)
+target_link_libraries(obs-lovense-endpoint PRIVATE
+  smartcam-core
+  connect-protocol
+  simpleble::simpleble
+  OBS::libobs
+)
 set_target_properties(obs-lovense-endpoint PROPERTIES
   PREFIX ""
   OUTPUT_NAME "obs-lovense-endpoint"
 )
+
+add_executable(test_connect tests/test_connect.cpp)
+target_link_libraries(test_connect PRIVATE connect-protocol)
+
+enable_testing()
+add_test(NAME connect COMMAND test_connect)
 
 install(TARGETS obs-lovense-endpoint
   LIBRARY DESTINATION bin/64bit
