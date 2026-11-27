@@ -80,6 +80,24 @@ std::string normalize_id(const std::string &address)
 	return out;
 }
 
+// "debb5f0b03d3" -> "DE:BB:5F:0B:03:D3" (bluetoothctl format).
+std::string colonize(const std::string &id)
+{
+	if (id.size() != 12)
+		return id;
+	std::string out;
+	for (size_t i = 0; i < id.size(); i += 2) {
+		if (i)
+			out += ':';
+		out += id.substr(i, 2);
+	}
+	// BlueZ device paths use the upper-case form of the address.
+	for (char &c : out)
+		c = static_cast<char>(
+			std::toupper(static_cast<unsigned char>(c)));
+	return out;
+}
+
 bool parse_battery(const std::string &msg, int &out)
 {
 	// Battery replies observed: "87", "s87" (and "battery:NN" defensively).
@@ -282,6 +300,9 @@ void Toy::shutdown()
 		} catch (...) {
 		}
 	}
+	// Drop the manager callback: it holds a shared_ptr to this Toy, so
+	// without this the Toy (and its exited worker thread) would leak.
+	on_dead = nullptr;
 }
 
 State Toy::snapshot() const
@@ -323,21 +344,27 @@ void Toy::worker_loop()
 		}
 		try {
 			if (dirty) {
+				// Read the target under level_mutex_ together
+				// with the dirty flag: an unlocked read could
+				// lose a just-arrived stop command.
+				int target;
+				{
+					std::lock_guard<std::mutex> lock(
+						level_mutex_);
+					target = target_level_;
+				}
 				State snap = snapshot();
-				if (snap.connected &&
-				    target_level_ != snap.level) {
-					write("Vibrate:" +
-					      std::to_string(target_level_) +
+				if (snap.connected && target != snap.level) {
+					write("Vibrate:" + std::to_string(target) +
 					      ";");
 					{
 						std::lock_guard<std::mutex>
 							lock(mutex_);
-						state_.level = target_level_;
+						state_.level = target;
 					}
 					blog(LOG_INFO,
 					     "[Lovense toys] %s level %d",
-					     address_.c_str(),
-					     target_level_);
+					     address_.c_str(), target);
 				}
 				// Slider floods re-wake us instantly; pace
 				// the loop so BLE sees <= one write per
@@ -347,9 +374,19 @@ void Toy::worker_loop()
 				write("Battery;"); // keepalive + battery
 			}
 		} catch (const std::exception &e) {
+			// A transient GATT error (e.g. BlueZ "In Progress"
+			// during a scan) must not kill the worker: an absent
+			// worker means the toy can never be stopped. Only a
+			// real disconnect ends the loop.
 			blog(LOG_WARNING, "[Lovense toys] %s worker error: %s",
 			     address_.c_str(), e.what());
-			break;
+			if (!snapshot().connected) {
+				blog(LOG_WARNING,
+				     "[Lovense toys] %s worker exiting (disconnected)",
+				     address_.c_str());
+				break;
+			}
+			std::this_thread::sleep_for(kWritePacing);
 		}
 	}
 }
@@ -381,25 +418,24 @@ void Toy::write(const std::string &cmd)
 
 void Toy::on_notify(const std::string &data)
 {
-	std::string buffer;
-	{
-		std::lock_guard<std::mutex> lock(mutex_);
-		notify_buffer_ += data;
-		buffer = notify_buffer_;
-	}
+	// Single buffer under lock; handle_message runs unlocked between
+	// messages. BlueZ delivers on one D-Bus thread today, but a
+	// copy-under-lock/process/write-back-under-lock pair would lose data
+	// if that ever changed.
+	std::unique_lock<std::mutex> lock(mutex_);
+	notify_buffer_ += data;
 	size_t pos;
-	while ((pos = buffer.find(';')) != std::string::npos) {
-		std::string msg = buffer.substr(0, pos);
-		buffer.erase(0, pos + 1);
+	while ((pos = notify_buffer_.find(';')) != std::string::npos) {
+		std::string msg = notify_buffer_.substr(0, pos);
+		notify_buffer_.erase(0, pos + 1);
 		while (!msg.empty() &&
 		       (msg.back() == '\r' || msg.back() == '\n'))
 			msg.pop_back();
-		if (!msg.empty())
-			handle_message(msg);
-	}
-	{
-		std::lock_guard<std::mutex> lock(mutex_);
-		notify_buffer_ = buffer;
+		if (msg.empty())
+			continue;
+		lock.unlock();
+		handle_message(msg);
+		lock.lock();
 	}
 }
 
@@ -637,20 +673,35 @@ void ToyManager::spawn_toy(SimpleBLE::Peripheral peripheral)
 			return;
 		toys_[toy->address()] = toy;
 	}
-	// Manager-side dead handler: holds the shared_ptr so the Toy survives
-	// its own disconnect callback, then unregisters.
-	toy->on_dead = [this, toy](const std::string &address) {
-		remove_toy(address, toy);
-	};
 	if (!toy->connect(peripheral)) {
 		remove_toy(toy->address(), toy);
 		return;
+	}
+	// Manager-side dead handler, set only AFTER a successful connect:
+	// SimpleBLE fires the disconnect callback synchronously from
+	// disconnect(), so the connect-retry cycles (which call
+	// disconnect() themselves) would otherwise unregister the toy
+	// mid-connect and orphan it if a later cycle succeeded. The
+	// callback captures the shared_ptr to keep the Toy alive through
+	// its own callback.
+	toy->on_dead = [this, toy](const std::string &address) {
+		remove_toy(address, toy);
+	};
+	if (!toy->snapshot().connected) {
+		// Raced: the toy dropped between connect() and callback
+		// registration — no callback will fire, so clean up here.
+		remove_toy(toy->address(), toy);
 	}
 }
 
 void ToyManager::remove_toy(const std::string &address,
 			    std::shared_ptr<Toy> keep_alive)
 {
+	// Shut the toy down first: joins its worker, drops the BLE link if
+	// any, and clears on_dead — whose lambda holds a shared_ptr, so
+	// without this every disconnected toy would leak forever.
+	if (keep_alive)
+		keep_alive->shutdown();
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		toys_.erase(address);
@@ -684,8 +735,13 @@ void ToyManager::reclaim_stale_links()
 				if (c != ':' && c != '-')
 					norm += (char)std::tolower(
 						(unsigned char)c);
-			if (!toys_.count(norm))
-				targets.push_back(addr);
+			if (toys_.count(norm))
+				continue; // managed (healthy) toy
+			// bluetoothctl wants the colon format; known_addrs_
+			// stores the normalized (toy-id) form.
+			if (norm.size() == 12 && addr.size() == 12)
+				norm = colonize(norm);
+			targets.push_back(norm.empty() ? addr : norm);
 		}
 	}
 	for (const std::string &addr : targets) {

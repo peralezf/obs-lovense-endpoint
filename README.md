@@ -14,9 +14,13 @@ The plugin does not include or replace Lovense's browser-source interface. It do
 | `127.0.0.1:20010` | Connect-PC emulation: `/GetToys`, `/usbList`, `/Vibrate` (HTTP) + `/ws` (control-link commands) |
 | BLE (`hci0` via BlueZ/SimpleBLE) | Lovense GATT profile: `DeviceType;`, `Battery;`, `Vibrate:0-20;` |
 
-Toy behavior: discovery by advertised name prefix `LVS-`, reconnect loop, 20 s battery keepalive, and stale-link reclaim (`bluetoothctl disconnect` + rescan) when the toy is powered but not advertising. Control-link sliders emit ~30 commands/s; writes are coalesced to one BLE write per ~120 ms.
+Toy behavior: discovery by advertised name prefix `LVS-`, one worker thread per toy (20 s battery keepalive, coalesced vibration writes), reconnect loop, and stale-link reclaim (`bluetoothctl disconnect` + rescan) when a toy is powered but not advertising — even while other toys stay connected. Two GATT generations are supported: legacy `5230xxxxx` (Diamo) and newer `5330xxxxx` (Lush 3 generation); BlueZ's cached GATT table is cleared between connect attempts when a toy fails to expose its service. Control-link sliders emit ~30 commands/s; writes are coalesced.
 
-Only `Vibrate` is mapped (Diamo-class toys); rotate/air/preset endpoints are acked and ignored. One toy at a time.
+Only `Vibrate` is mapped (rotate/air/preset endpoints are acked and ignored). Multiple toys are supported at once; each is controlled by its own id.
+
+## Dock
+
+The plugin adds a **Docks → "Lovense Toys"** panel: endpoint status, one row per connected toy (model, id, live battery, 0–20 vibration slider), and a **Stop all toys** button.
 
 OBS log lines to look for: `[Lovense endpoint] listening on 127.0.0.1:11000/...`, `[Lovense toys] Connect-PC endpoint listening on 127.0.0.1:20010`, `[Lovense toys] connected to LVS-... toy_id ...`.
 

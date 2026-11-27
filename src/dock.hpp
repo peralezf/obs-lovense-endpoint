@@ -21,7 +21,10 @@ class ToyManager;
 
 class LovenseDock : public QWidget {
 public:
-	LovenseDock(toy::ToyManager *toys, std::function<bool()> relay_ok,
+	// alive() guards the poll against teardown races: the frontend may
+	// defer dock deletion, so the timer can outlive the toy layer.
+	LovenseDock(toy::ToyManager *toys, std::function<bool()> alive,
+		    std::function<bool()> relay_ok,
 		    std::function<bool()> connectpc_ok,
 		    QWidget *parent = nullptr);
 
@@ -30,6 +33,7 @@ private:
 	void sync_rows();
 
 	toy::ToyManager *toys_;
+	std::function<bool()> alive_;
 	std::function<bool()> relay_ok_;
 	std::function<bool()> connectpc_ok_;
 

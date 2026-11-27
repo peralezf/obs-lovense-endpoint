@@ -3,15 +3,17 @@
 #include <obs-module.h>
 
 #include <QHBoxLayout>
+#include <QSignalBlocker>
 
 #include "toy_ble.hpp"
 
 namespace lovense {
 
-LovenseDock::LovenseDock(toy::ToyManager *toys, std::function<bool()> relay_ok,
+LovenseDock::LovenseDock(toy::ToyManager *toys, std::function<bool()> alive,
+			 std::function<bool()> relay_ok,
 			 std::function<bool()> connectpc_ok, QWidget *parent)
-	: QWidget(parent), toys_(toys), relay_ok_(std::move(relay_ok)),
-	  connectpc_ok_(std::move(connectpc_ok))
+	: QWidget(parent), toys_(toys), alive_(std::move(alive)),
+	  relay_ok_(std::move(relay_ok)), connectpc_ok_(std::move(connectpc_ok))
 {
 	auto *root = new QVBoxLayout(this);
 	root->setContentsMargins(8, 8, 8, 8);
@@ -45,6 +47,8 @@ LovenseDock::LovenseDock(toy::ToyManager *toys, std::function<bool()> relay_ok,
 
 void LovenseDock::refresh()
 {
+	if (alive_ && !alive_())
+		return;
 	const bool relay = relay_ok_ && relay_ok_();
 	const bool connectpc = connectpc_ok_ && connectpc_ok_();
 	endpoints_->setText(QString("Endpoints: 11000 relay %1 · 20010 toys %2")
@@ -52,16 +56,12 @@ void LovenseDock::refresh()
 					 connectpc ? "✓" : "✗"));
 
 	std::vector<toy::State> states;
-	bool scanning_down = false;
-	if (toys_) {
+	if (toys_)
 		states = toys_->snapshot_all();
-	}
 	sync_rows();
 
 	if (states.empty()) {
-		summary_->setText(
-			scanning_down ? QString("No toys (toy layer down)")
-				      : QString("No toys connected — scanning…"));
+		summary_->setText(QString("No toys connected — scanning…"));
 		stop_all_->setEnabled(false);
 		return;
 	}
@@ -94,13 +94,19 @@ void LovenseDock::refresh()
 							       state.battery)
 					     : QString()));
 		if (!sit->second->isSliderDown() &&
-		    sit->second->value() != state.level)
+		    sit->second->value() != state.level) {
+			// Programmatic update: block the signal so the poll
+			// doesn't re-send the old level as a user command.
+			const QSignalBlocker blocker(sit->second);
 			sit->second->setValue(state.level);
+		}
 	}
 }
 
 void LovenseDock::sync_rows()
 {
+	if (alive_ && !alive_())
+		return;
 	std::vector<toy::State> states =
 		toys_ ? toys_->snapshot_all() : std::vector<toy::State>();
 
@@ -133,6 +139,7 @@ void LovenseDock::sync_rows()
 		slider->setRange(0, 20);
 		slider->setValue(state.level);
 		slider->setToolTip("Vibration level (0-20)");
+		slider->setFocusPolicy(Qt::StrongFocus);
 		layout->addWidget(label, 1);
 		layout->addWidget(slider, 1);
 		rows_layout_->addWidget(row);

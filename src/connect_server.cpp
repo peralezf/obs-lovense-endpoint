@@ -85,6 +85,12 @@ bool ConnectServer::start()
 				blog(LOG_WARNING,
 				     "[Lovense toys] http handler error: %s",
 				     e.what());
+			} catch (...) {
+				// Anything escaping into asio's run() would
+				// end the whole 20010 endpoint for the
+				// session.
+				blog(LOG_WARNING,
+				     "[Lovense toys] http handler unknown error");
 			}
 		});
 

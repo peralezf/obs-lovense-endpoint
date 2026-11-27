@@ -2,6 +2,8 @@
 // so this TU needs nothing beyond OpenSSL + the C++ standard library.
 #include "lovense_websocket_common.hpp"
 
+#include <array>
+
 #include <openssl/evp.h>
 
 namespace lovense {
@@ -44,17 +46,17 @@ std::string base64_encode(const unsigned char *in, size_t len)
 
 bool base64_decode(const std::string &in, std::string &out)
 {
-	static signed char rev[256];
-	static bool init = false;
-	if (!init) {
-		for (int i = 0; i < 256; i++)
-			rev[i] = -1;
+	// Thread-safe one-time init (a second transport thread would race a
+	// plain bool flag).
+	static const auto rev = [] {
+		std::array<signed char, 256> table{};
+		table.fill(-1);
 		const char *alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 				    "abcdefghijklmnopqrstuvwxyz0123456789+/";
 		for (int i = 0; i < 64; i++)
-			rev[(unsigned char)alpha[i]] = (signed char)i;
-		init = true;
-	}
+			table[(unsigned char)alpha[i]] = (signed char)i;
+		return table;
+	}();
 	out.clear();
 	if (in.size() % 4 != 0)
 		return false;

@@ -82,6 +82,7 @@ std::unique_ptr<EndpointServer> g_endpoint;
 std::unique_ptr<toy::ToyManager> g_toys;
 std::unique_ptr<connectpc::ConnectServer> g_connectpc;
 bool g_dock_added = false;
+std::atomic<bool> g_unloading{false};
 
 // Docks must be created on the UI thread once the frontend is up; the
 // frontend owns (and destroys) the widget itself.
@@ -92,7 +93,8 @@ void frontend_event(enum obs_frontend_event event, void *)
 	if (!g_toys || !g_connectpc)
 		return;
 	auto *dock = new LovenseDock(
-		g_toys.get(), [] { return g_endpoint != nullptr; },
+		g_toys.get(), [] { return !g_unloading.load(); },
+		[] { return g_endpoint != nullptr; },
 		[] { return g_connectpc != nullptr; });
 	if (obs_frontend_add_dock_by_id("lovense-toys", "Lovense Toys", dock))
 		g_dock_added = true;
@@ -141,6 +143,10 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	// The dock polls g_toys on a 1 s timer; if the frontend defers
+	// widget deletion, a tick could otherwise land after the teardown
+	// below. refresh() checks this flag first.
+	g_unloading = true;
 	obs_frontend_remove_event_callback(frontend_event, nullptr);
 	if (g_dock_added)
 		obs_frontend_remove_dock("lovense-toys");

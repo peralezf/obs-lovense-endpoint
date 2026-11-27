@@ -38,7 +38,7 @@ case "$(uname -m)" in
 	*) printf 'Error: unsupported 64-bit architecture: %s\n' "$(uname -m)" >&2; exit 1 ;;
 esac
 
-for command_name in cmake c++ make; do
+for command_name in cmake c++ make git; do
 	if ! command -v "$command_name" >/dev/null 2>&1; then
 		printf 'Error: required build tool not found: %s\n' "$command_name" >&2
 		printf 'Install a C++ compiler, CMake, and Make, then retry.\n' >&2
