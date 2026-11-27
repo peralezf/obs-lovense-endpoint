@@ -52,20 +52,18 @@ std::string lower(const std::string &s)
 	return out;
 }
 
-json toy_entry(const ToyControl &toy)
+json toy_entry(const ToyInfo &toy)
 {
 	json entry;
-	std::string id = toy.toy_id();
-	std::string model = toy.model();
-	entry["id"] = id;
-	entry["toyId"] = id;
-	entry["name"] = model;
-	entry["nickName"] = model;
+	entry["id"] = toy.id;
+	entry["toyId"] = toy.id;
+	entry["name"] = toy.model;
+	entry["nickName"] = toy.model;
 	entry["status"] = 1;
 	entry["version"] = "1";
-	entry["toyType"] = lower(model);
-	if (toy.battery() >= 0)
-		entry["battery"] = toy.battery();
+	entry["toyType"] = lower(toy.model);
+	if (toy.battery >= 0)
+		entry["battery"] = toy.battery;
 	return entry;
 }
 
@@ -125,8 +123,10 @@ int handle_request(const std::string &method, const std::string &resource,
 	}
 	if (path == "/gettoys" || path == "/gettoy") {
 		json data = json::object();
-		if (toy && toy->connected())
-			data[toy->toy_id()] = toy_entry(*toy);
+		if (toy) {
+			for (const ToyInfo &info : toy->list())
+				data[info.id] = toy_entry(info);
+		}
 		body_out = ok_body(data);
 		return 200;
 	}
@@ -144,17 +144,26 @@ int handle_request(const std::string &method, const std::string &resource,
 			level = 0;
 		}
 		std::string target = lower(query_value(resource, "t"));
-		if (toy && toy->connected() && !target.empty() &&
-		    target != toy->toy_id() && warn)
-			warn("vibrate for unknown toy " + target);
-		if (toy)
-			toy->set_level(level);
+		if (toy) {
+			if (target.empty()) {
+				// No id given: global command, drive everyone.
+				toy->stop_all();
+				if (level > 0)
+					for (const ToyInfo &info :
+					     toy->list())
+						toy->set_level_for(info.id,
+								   level);
+			} else if (!toy->set_level_for(target, level) &&
+				   warn) {
+				warn("vibrate for unknown toy " + target);
+			}
+		}
 		body_out = ok_body(json::object());
 		return 200;
 	}
 	if (path == "/stop" || path == "/command") {
 		if (toy)
-			toy->set_level(0);
+			toy->stop_all();
 		body_out = ok_body(json::object());
 		return 200;
 	}

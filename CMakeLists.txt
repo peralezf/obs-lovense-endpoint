@@ -10,9 +10,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 find_package(libobs REQUIRED)
+find_package(obs-frontend-api REQUIRED)
+find_package(Qt6 COMPONENTS Widgets REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(Boost REQUIRED)
+
+# Target name moved between OBS versions (namespaced in 33).
+if(TARGET OBS::obs-frontend-api)
+  set(LOVENSE_FRONTEND_API OBS::obs-frontend-api)
+else()
+  set(LOVENSE_FRONTEND_API obs-frontend-api::obs-frontend-api)
+endif()
+
+set(CMAKE_AUTOMOC ON)
 
 find_path(WEBSOCKETPP_INCLUDE_DIR websocketpp/server.hpp)
 find_path(NLOHMANN_JSON_INCLUDE_DIR nlohmann/json.hpp)
@@ -61,11 +72,14 @@ add_library(obs-lovense-endpoint MODULE
   src/endpoint.cpp
   src/connect_server.cpp
   src/toy_ble.cpp
+  src/dock.cpp
 )
 target_link_libraries(obs-lovense-endpoint PRIVATE
   smartcam-core
   connect-protocol
   simpleble::simpleble
+  Qt6::Widgets
+  ${LOVENSE_FRONTEND_API}
   OBS::libobs
 )
 set_target_properties(obs-lovense-endpoint PROPERTIES

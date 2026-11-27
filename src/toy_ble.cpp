@@ -1,10 +1,12 @@
 #include "toy_ble.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <functional>
+#include <set>
+#include <thread>
 
 #include <simpleble/SimpleBLE.h>
 
@@ -19,9 +21,26 @@ constexpr auto kScanTimeout = 8s;
 constexpr auto kRetryDelay = 3s;
 constexpr auto kKeepaliveInterval = 20s;
 constexpr auto kWritePacing = 50ms;
-constexpr auto kCoalesceInterval = 120ms;
+constexpr auto kIdleScanInterval = 10s;
 constexpr const char *kNamePrefix = "LVS-"; // random-static MACs: match by name
 constexpr int kMaxLevel = 20;
+
+// Lovense GATT families: legacy toys use 5230xxxxx (Diamo04), newer
+// generations use 5330xxxxx (Lush129). Same structure, same ASCII protocol.
+struct GattFamily {
+	const char *service;
+	const char *write_char;
+	const char *notify_char;
+};
+const GattFamily kFamilies[] = {
+	{"52300001-0023-4bd4-bbd5-a6920e4c5653",
+	 "52300002-0023-4bd4-bbd5-a6920e4c5653",
+	 "52300003-0023-4bd4-bbd5-a6920e4c5653"},
+	{"53300001-0023-4bd4-bbd5-a6920e4c5653",
+	 "53300002-0023-4bd4-bbd5-a6920e4c5653",
+	 "53300003-0023-4bd4-bbd5-a6920e4c5653"},
+};
+constexpr size_t kFamilyCount = sizeof(kFamilies) / sizeof(kFamilies[0]);
 
 int clamp_level(int level)
 {
@@ -84,16 +103,35 @@ bool parse_battery(const std::string &msg, int &out)
 	return true;
 }
 
-// "R:04,DEBB5F0B03D3" / "R:04:DEBB5F0B03D3" -> "debb5f0b03d3".
+void run_bluetoothctl(const std::vector<std::string> &args)
+{
+	std::string cmd = "bluetoothctl";
+	for (const auto &arg : args)
+		cmd += " '" + arg + "'";
+	cmd += " >/dev/null 2>&1";
+	int rc = std::system(cmd.c_str());
+	(void)rc;
+}
+
+// "R:04,DEBB5F0B03D3" / "R:04:DEBB5F0B03D3" -> "debb5f0b03d3";
+// new-gen toys answer "S:129:EBA897551894" instead.
 bool parse_device_type(const std::string &msg, std::string &out)
 {
-	if (msg.compare(0, 2, "R:") != 0)
+	size_t value_start = std::string::npos;
+	if (msg.compare(0, 2, "R:") == 0) {
+		size_t sep = msg.find_first_of(",:", 2);
+		if (sep == std::string::npos)
+			return false;
+		value_start = sep + 1;
+	} else if (msg.compare(0, 2, "S:") == 0) {
+		size_t sep = msg.find(':', 2);
+		if (sep == std::string::npos)
+			return false;
+		value_start = sep + 1;
+	} else {
 		return false;
-	size_t sep = msg.find_first_of(",:", 2);
-	if (sep == std::string::npos)
-		return false;
-	std::string id = msg.substr(sep + 1);
-	id = normalize_id(id);
+	}
+	std::string id = normalize_id(msg.substr(value_start));
 	if (id.size() != 12)
 		return false;
 	for (char c : id)
@@ -105,74 +143,154 @@ bool parse_device_type(const std::string &msg, std::string &out)
 
 } // namespace
 
-ToyManager::ToyManager() = default;
+// ---- Toy -------------------------------------------------------------------
 
-ToyManager::~ToyManager()
+Toy::Toy(std::string address) : address_(std::move(address)) {}
+
+Toy::~Toy()
 {
-	stop();
+	shutdown();
 }
 
-void ToyManager::start()
+bool Toy::connect(SimpleBLE::Peripheral peripheral)
 {
-	if (running_.exchange(true))
-		return;
-	worker_ = std::thread([this] { run_loop(); });
-	coalescer_ = std::thread([this] { coalesce_loop(); });
-	blog(LOG_INFO, "[Lovense toys] manager started");
-}
+	try {
+		peripheral.set_callback_on_disconnected([this] {
+			auto self = shared_from_this(); // survive the callback
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				peripheral_ = SimpleBLE::Peripheral();
+				have_peripheral_ = false;
+				state_.connected = false;
+				state_.level = 0;
+			}
+			blog(LOG_INFO, "[Lovense toys] %s disconnected",
+			     address_.c_str());
+			if (on_dead)
+				on_dead(address_);
+		});
 
-void ToyManager::stop()
-{
-	if (!running_.exchange(false))
-		return;
-	{
-		std::lock_guard<std::mutex> lock(stop_mutex_);
+		// Service discovery can lag or stall on first contact (Lush129
+		// hit both: notify() before services resolved, then nothing).
+		// Retry the whole cycle; always drop the link on failure so
+		// the toy re-advertises, and clear BlueZ's cached GATT db
+		// between cycles — a stale cache served an EMPTY vendor table
+		// for the Lush until the device object was removed.
+		size_t family = SIZE_MAX;
+		for (int cycle = 0; cycle < 3 && family == SIZE_MAX; cycle++) {
+			if (cycle > 0) {
+				try {
+					peripheral.disconnect();
+				} catch (...) {
+				}
+				run_bluetoothctl({"remove", address_});
+				std::this_thread::sleep_for(1s);
+			}
+			try {
+				peripheral.connect();
+			} catch (const std::exception &e) {
+				blog(LOG_WARNING,
+				     "[Lovense toys] %s connect attempt %d: %s",
+				     address_.c_str(), cycle + 1, e.what());
+				continue;
+			}
+			if (!peripheral.is_connected())
+				continue;
+			for (int wait = 0; wait < 30 && family == SIZE_MAX;
+			     wait++) {
+				for (auto &service : peripheral.services())
+					for (size_t f = 0; f < kFamilyCount;
+					     f++)
+						if (service.uuid() ==
+						    kFamilies[f].service)
+							family = f;
+				if (family == SIZE_MAX)
+					std::this_thread::sleep_for(200ms);
+			}
+			if (family == SIZE_MAX)
+				blog(LOG_WARNING,
+				     "[Lovense toys] %s services unresolved on attempt %d",
+				     address_.c_str(), cycle + 1);
+		}
+		if (family == SIZE_MAX) {
+			try {
+				peripheral.disconnect();
+			} catch (...) {
+			}
+			throw std::runtime_error(
+				"Lovense service not found after connect");
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			peripheral_ = peripheral;
+			have_peripheral_ = true;
+			family_ = family;
+			state_.connected = true;
+			state_.id = address_;
+			state_.model = model_from_name(peripheral.identifier());
+			state_.battery = -1;
+			state_.level = 0;
+			notify_buffer_.clear();
+		}
+		peripheral.notify(kFamilies[family].service,
+				  kFamilies[family].notify_char,
+				  [this](SimpleBLE::ByteArray payload) {
+					  on_notify(std::string(
+						  payload.begin(),
+						  payload.end()));
+				  });
+		write("DeviceType;");
+		std::this_thread::sleep_for(150ms);
+		write("Battery;");
+		stop_ = false;
+		worker_ = std::thread([this] { worker_loop(); });
+		blog(LOG_INFO,
+		     "[Lovense toys] connected to %s (%s) toy_id %s",
+		     peripheral.identifier().c_str(),
+		     peripheral.address().c_str(), address_.c_str());
+		return true;
+	} catch (const std::exception &e) {
+		blog(LOG_WARNING, "[Lovense toys] connect failed for %s: %s",
+		     address_.c_str(), e.what());
+		return false;
 	}
-	stop_cv_.notify_all();
+}
+
+void Toy::shutdown()
+{
+	stop_ = true;
 	{
 		std::lock_guard<std::mutex> lock(level_mutex_);
 		level_dirty_ = true;
 	}
 	level_cv_.notify_all();
-	disconnect_local();
 	if (worker_.joinable())
 		worker_.join();
-	if (coalescer_.joinable())
-		coalescer_.join();
-	blog(LOG_INFO, "[Lovense toys] manager stopped");
+	SimpleBLE::Peripheral peripheral;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		peripheral = peripheral_;
+		peripheral_ = SimpleBLE::Peripheral();
+		have_peripheral_ = false;
+		state_.connected = false;
+		state_.level = 0;
+	}
+	if (peripheral.initialized()) {
+		try {
+			peripheral.disconnect();
+		} catch (...) {
+		}
+	}
 }
 
-State ToyManager::snapshot() const
+State Toy::snapshot() const
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	return state_;
 }
 
-bool ToyManager::connected() const
-{
-	std::lock_guard<std::mutex> lock(mutex_);
-	return state_.connected;
-}
-
-std::string ToyManager::toy_id() const
-{
-	std::lock_guard<std::mutex> lock(mutex_);
-	return state_.toy_id;
-}
-
-std::string ToyManager::model() const
-{
-	std::lock_guard<std::mutex> lock(mutex_);
-	return state_.model;
-}
-
-int ToyManager::battery() const
-{
-	std::lock_guard<std::mutex> lock(mutex_);
-	return state_.battery;
-}
-
-void ToyManager::set_level(int level)
+void Toy::set_level(int level)
 {
 	{
 		std::lock_guard<std::mutex> lock(level_mutex_);
@@ -182,233 +300,86 @@ void ToyManager::set_level(int level)
 	level_cv_.notify_all();
 }
 
-void ToyManager::coalesce_loop()
+void Toy::worker_loop()
 {
-	while (running_) {
-		int level = 0;
+	while (!stop_) {
+		bool dirty = false;
 		{
 			std::unique_lock<std::mutex> lock(level_mutex_);
-			level_cv_.wait(lock, [this] {
-				return level_dirty_ || !running_.load();
-			});
-			if (!running_)
-				return;
-			level = target_level_;
+			level_cv_.wait_for(lock, kKeepaliveInterval,
+					   [this] {
+						   return level_dirty_ ||
+							  stop_.load();
+					   });
+			dirty = level_dirty_;
 			level_dirty_ = false;
 		}
-		try {
-			State snap;
-			{
-				std::lock_guard<std::mutex> lock(mutex_);
-				snap = state_;
-			}
-			if (snap.connected && level != snap.level) {
-				write("Vibrate:" + std::to_string(level) + ";");
-				{
-					std::lock_guard<std::mutex> lock(mutex_);
-					state_.level = level;
-				}
-				blog(LOG_INFO, "[Lovense toys] level %d", level);
-			}
-		} catch (const std::exception &e) {
-			blog(LOG_WARNING, "[Lovense toys] vibrate failed: %s",
-			     e.what());
-		}
-		std::this_thread::sleep_for(kCoalesceInterval);
-	}
-}
-
-void ToyManager::run_loop()
-{
-	blog(LOG_INFO, "[Lovense toys] loop running");
-	while (running_) {
-		try {
-			if (!ensure_connected()) {
-				std::unique_lock<std::mutex> lock(stop_mutex_);
-				stop_cv_.wait_for(lock, kRetryDelay,
-						  [this] {
-							  return !running_.load();
-						  });
-				continue;
-			}
-			// Connected: keepalive + battery refresh until the
-			// link drops or we are stopped.
-			while (running_) {
-				{
-					std::lock_guard<std::mutex> lock(mutex_);
-					if (!state_.connected)
-						break;
-				}
-				std::unique_lock<std::mutex> lock(stop_mutex_);
-				stop_cv_.wait_for(lock, kKeepaliveInterval,
-						  [this] {
-							  return !running_.load();
-						  });
-				if (!running_)
-					break;
-				{
-					std::lock_guard<std::mutex> lock(mutex_);
-					if (!state_.connected)
-						break;
-				} // not held across write(): write() locks mutex_
-				write("Battery;");
-			}
-		} catch (const std::exception &e) {
-			blog(LOG_WARNING, "[Lovense toys] loop error: %s",
-			     e.what());
-			disconnect_local();
-		}
-	}
-}
-
-bool ToyManager::is_lovense_name(const std::string &name)
-{
-	return name.rfind(kNamePrefix, 0) == 0;
-}
-
-bool ToyManager::ensure_connected()
-{
-	blog(LOG_DEBUG, "[Lovense toys] checking bluetooth power");
-	if (!SimpleBLE::Adapter::bluetooth_enabled()) {
-		blog(LOG_WARNING, "[Lovense toys] bluetooth is disabled");
-		return false;
-	}
-	blog(LOG_DEBUG, "[Lovense toys] getting adapters");
-	auto adapters = SimpleBLE::Adapter::get_adapters();
-	if (adapters.empty()) {
-		blog(LOG_WARNING, "[Lovense toys] no bluetooth adapter found");
-		return false;
-	}
-	auto &adapter = adapters[0];
-	blog(LOG_INFO, "[Lovense toys] scanning on %s",
-	     adapter.identifier().c_str());
-
-	adapter.scan_for(int(std::chrono::duration_cast<std::chrono::milliseconds>(
-				  kScanTimeout)
-				  .count()));
-	auto found = adapter.scan_get_results();
-	blog(LOG_INFO, "[Lovense toys] scan results: %zu", found.size());
-	for (auto &peripheral : found) {
-		if (is_lovense_name(peripheral.identifier()))
-			return connect_peripheral(peripheral);
-	}
-
-	// Not advertising: nearly always a stale BlueZ link from a previous
-	// session (bluetoothctl reports Connected: yes and the toy stays
-	// silent). Drop it and rescan once — verified recovery path.
-	std::string addr = last_addr_.empty() ? bluez_known_lovense_addr()
-					      : last_addr_;
-	if (addr.empty())
-		return false;
-	blog(LOG_INFO,
-	     "[Lovense toys] toy not advertising; dropping stale link to %s",
-	     addr.c_str());
-	run_bluetoothctl({"disconnect", addr});
-	adapter.scan_for(int(std::chrono::duration_cast<std::chrono::milliseconds>(
-				  kScanTimeout)
-				  .count()));
-	for (auto &peripheral : adapter.scan_get_results()) {
-		if (is_lovense_name(peripheral.identifier()))
-			return connect_peripheral(peripheral);
-	}
-	return false;
-}
-
-bool ToyManager::connect_peripheral(SimpleBLE::Peripheral &peripheral)
-{
-	try {
-		peripheral.set_callback_on_disconnected([this] {
-			on_disconnected();
-		});
-		peripheral.connect();
-		if (!peripheral.is_connected())
-			return false;
-
-		std::string model = model_from_name(peripheral.identifier());
+		if (stop_)
+			break;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			peripheral_ = std::make_shared<SimpleBLE::Peripheral>(
-				peripheral);
-			last_addr_ = peripheral.address();
-			state_.connected = true;
-			state_.toy_id = normalize_id(peripheral.address());
-			state_.model = model;
-			state_.battery = -1;
-			state_.level = 0;
-			notify_buffer_.clear();
+			if (!state_.connected)
+				break;
 		}
-		peripheral.notify(kService, kNotifyChar,
-				  [this](SimpleBLE::ByteArray payload) {
-					  on_notify(std::string(
-						  payload.begin(),
-						  payload.end()));
-				  });
-		write("DeviceType;");
-		std::this_thread::sleep_for(150ms);
-		write("Battery;");
-		State snap = snapshot();
-		blog(LOG_INFO,
-		     "[Lovense toys] connected to %s (%s) toy_id %s",
-		     peripheral.identifier().c_str(),
-		     peripheral.address().c_str(), snap.toy_id.c_str());
-		return true;
-	} catch (const std::exception &e) {
-		blog(LOG_WARNING, "[Lovense toys] connect failed: %s",
-		     e.what());
-		disconnect_local();
-		return false;
-	}
-}
-
-void ToyManager::disconnect_local()
-{
-	std::shared_ptr<SimpleBLE::Peripheral> peripheral;
-	{
-		std::lock_guard<std::mutex> lock(mutex_);
-		peripheral = peripheral_;
-		peripheral_.reset();
-		state_.connected = false;
-		state_.level = 0;
-	}
-	if (peripheral) {
 		try {
-			peripheral->disconnect();
-		} catch (...) {
+			if (dirty) {
+				State snap = snapshot();
+				if (snap.connected &&
+				    target_level_ != snap.level) {
+					write("Vibrate:" +
+					      std::to_string(target_level_) +
+					      ";");
+					{
+						std::lock_guard<std::mutex>
+							lock(mutex_);
+						state_.level = target_level_;
+					}
+					blog(LOG_INFO,
+					     "[Lovense toys] %s level %d",
+					     address_.c_str(),
+					     target_level_);
+				}
+				// Slider floods re-wake us instantly; pace
+				// the loop so BLE sees <= one write per
+				// kWritePacing.
+				std::this_thread::sleep_for(kWritePacing);
+			} else {
+				write("Battery;"); // keepalive + battery
+			}
+		} catch (const std::exception &e) {
+			blog(LOG_WARNING, "[Lovense toys] %s worker error: %s",
+			     address_.c_str(), e.what());
+			break;
 		}
 	}
 }
 
-void ToyManager::on_disconnected()
+void Toy::write(const std::string &cmd)
 {
-	std::lock_guard<std::mutex> lock(mutex_);
-	peripheral_.reset();
-	state_.connected = false;
-	state_.level = 0;
-	blog(LOG_INFO, "[Lovense toys] toy disconnected");
-}
-
-void ToyManager::write(const std::string &cmd)
-{
-	std::shared_ptr<SimpleBLE::Peripheral> peripheral;
+	SimpleBLE::Peripheral peripheral;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		peripheral = peripheral_;
 	}
-	if (!peripheral || !peripheral->is_connected())
+	if (!peripheral.initialized() || !peripheral.is_connected())
 		throw std::runtime_error("toy not connected");
 
 	std::lock_guard<std::mutex> pace(write_mutex_);
 	SimpleBLE::ByteArray payload(cmd.begin(), cmd.end());
 	try {
-		peripheral->write_request(kService, kWriteChar, payload);
+		peripheral.write_request(kFamilies[family_].service,
+					 kFamilies[family_].write_char,
+					 payload);
 	} catch (...) {
 		// Some firmwares only accept write-without-response.
-		peripheral->write_command(kService, kWriteChar, payload);
+		peripheral.write_command(kFamilies[family_].service,
+					 kFamilies[family_].write_char,
+					 payload);
 	}
 	std::this_thread::sleep_for(kWritePacing);
 }
 
-void ToyManager::on_notify(const std::string &data)
+void Toy::on_notify(const std::string &data)
 {
 	std::string buffer;
 	{
@@ -432,18 +403,19 @@ void ToyManager::on_notify(const std::string &data)
 	}
 }
 
-void ToyManager::handle_message(const std::string &msg)
+void Toy::handle_message(const std::string &msg)
 {
 	std::string id;
 	if (parse_device_type(msg, id)) {
 		std::string previous;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			previous = state_.toy_id;
-			state_.toy_id = id;
+			previous = state_.id;
+			state_.id = id;
 		}
 		if (previous != id)
-			blog(LOG_INFO, "[Lovense toys] toy id %s", id.c_str());
+			blog(LOG_INFO, "[Lovense toys] toy id %s (%s)",
+			     id.c_str(), address_.c_str());
 		return;
 	}
 	int battery = 0;
@@ -455,50 +427,307 @@ void ToyManager::handle_message(const std::string &msg)
 			state_.battery = battery;
 		}
 		if (changed)
-			blog(LOG_INFO, "[Lovense toys] battery %d%%", battery);
+			blog(LOG_INFO, "[Lovense toys] %s battery %d%%",
+			     address_.c_str(), battery);
 		return;
 	}
 	// "OK" acks and anything else: not worth log spam.
 }
 
-void ToyManager::run_bluetoothctl(const std::vector<std::string> &args)
+// ---- ToyManager ------------------------------------------------------------
+
+ToyManager::ToyManager() = default;
+
+ToyManager::~ToyManager()
 {
-	std::string cmd = "bluetoothctl";
-	for (const auto &arg : args)
-		cmd += " '" + arg + "'";
-	cmd += " >/dev/null 2>&1";
-	int rc = std::system(cmd.c_str());
-	(void)rc;
+	stop();
 }
 
-std::string ToyManager::bluez_known_lovense_addr()
+void ToyManager::start()
 {
-	FILE *pipe = popen("bluetoothctl devices 2>/dev/null", "r");
-	if (!pipe)
-		return {};
-	std::string out;
-	char buf[256];
-	while (fgets(buf, sizeof(buf), pipe)) {
-		// "Device DE:BB:5F:0B:03:D3 LVS-Diamo04"
-		out += buf;
+	if (running_.exchange(true))
+		return;
+	scanner_ = std::thread([this] { scan_loop(); });
+	blog(LOG_INFO, "[Lovense toys] manager started");
+}
+
+void ToyManager::stop()
+{
+	if (!running_.exchange(false))
+		return;
+	scan_cv_.notify_all();
+	if (scanner_.joinable())
+		scanner_.join();
+	std::vector<std::shared_ptr<Toy>> all;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (auto &kv : toys_)
+			all.push_back(kv.second);
+		toys_.clear();
 	}
+	for (auto &toy : all)
+		toy->shutdown();
+	blog(LOG_INFO, "[Lovense toys] manager stopped");
+}
+
+std::vector<connectpc::ToyInfo> ToyManager::list() const
+{
+	std::vector<connectpc::ToyInfo> out;
+	std::lock_guard<std::mutex> lock(mutex_);
+	for (auto &kv : toys_) {
+		State snap = kv.second->snapshot();
+		if (!snap.connected)
+			continue;
+		connectpc::ToyInfo info;
+		info.id = snap.id;
+		info.model = snap.model;
+		info.battery = snap.battery;
+		out.push_back(std::move(info));
+	}
+	return out;
+}
+
+std::vector<State> ToyManager::snapshot_all() const
+{
+	std::vector<State> out;
+	std::lock_guard<std::mutex> lock(mutex_);
+	for (auto &kv : toys_) {
+		State snap = kv.second->snapshot();
+		if (snap.connected)
+			out.push_back(std::move(snap));
+	}
+	return out;
+}
+
+size_t ToyManager::connected_count() const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return connected_any_ ? toys_.size() : 0;
+}
+
+bool ToyManager::set_level_for(const std::string &toy_id, int level)
+{
+	std::shared_ptr<Toy> toy;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		auto it = toys_.find(normalize_id(toy_id));
+		if (it == toys_.end())
+			return false;
+		toy = it->second;
+	}
+	if (!toy->snapshot().connected)
+		return false;
+	toy->set_level(level);
+	return true;
+}
+
+void ToyManager::stop_all()
+{
+	std::vector<std::shared_ptr<Toy>> all;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (auto &kv : toys_)
+			all.push_back(kv.second);
+	}
+	for (auto &toy : all)
+		if (toy->snapshot().connected)
+			toy->set_level(0);
+}
+
+bool ToyManager::is_lovense_name(const std::string &name)
+{
+	return name.rfind(kNamePrefix, 0) == 0;
+}
+
+void ToyManager::scan_loop()
+{
+	blog(LOG_INFO, "[Lovense toys] scan loop running");
+	while (running_) {
+		try {
+			if (!SimpleBLE::Adapter::bluetooth_enabled()) {
+				blog(LOG_WARNING,
+				     "[Lovense toys] bluetooth is disabled");
+				std::unique_lock<std::mutex> lock(scan_mutex_);
+				scan_cv_.wait_for(lock, 5s, [this] {
+					return !running_.load();
+				});
+				continue;
+			}
+			auto adapters = SimpleBLE::Adapter::get_adapters();
+			if (adapters.empty()) {
+				blog(LOG_WARNING,
+				     "[Lovense toys] no bluetooth adapter found");
+				std::unique_lock<std::mutex> lock(scan_mutex_);
+				scan_cv_.wait_for(lock, 5s, [this] {
+					return !running_.load();
+				});
+				continue;
+			}
+			auto &adapter = adapters[0];
+			adapter.scan_for(
+				int(std::chrono::duration_cast<
+				    std::chrono::milliseconds>(kScanTimeout)
+					    .count()));
+			auto results = adapter.scan_get_results();
+
+			std::vector<SimpleBLE::Peripheral> candidates;
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				connected_any_ = false;
+				for (auto &kv : toys_)
+					if (kv.second->snapshot().connected)
+						connected_any_ = true;
+			}
+
+			for (auto &peripheral : results) {
+				if (!is_lovense_name(peripheral.identifier()))
+					continue;
+				std::string addr =
+					normalize_id(peripheral.address());
+				{
+					std::lock_guard<std::mutex> lock(
+						mutex_);
+					if (std::find(known_addrs_.begin(),
+						      known_addrs_.end(),
+						      addr) ==
+					    known_addrs_.end())
+						known_addrs_.push_back(addr);
+					if (toys_.count(addr))
+						continue; // already managed
+				}
+				candidates.push_back(peripheral);
+			}
+			for (auto &peripheral : candidates)
+				spawn_toy(peripheral);
+
+			blog(LOG_INFO,
+			     "[Lovense toys] scan: %zu results, %zu toy(s) connected",
+			     results.size(), connected_count());
+
+			// Stale-link reclaim runs whenever a scan yields no
+			// new LVS- candidates, even while other toys are
+			// connected — a zombie link on one toy must not block
+			// it from re-advertising.
+			if (candidates.empty())
+				reclaim_stale_links();
+
+			std::unique_lock<std::mutex> lock(scan_mutex_);
+			scan_cv_.wait_for(
+				lock,
+				(connected_any_ ? kIdleScanInterval
+						: kRetryDelay),
+				[this] { return !running_.load(); });
+		} catch (const std::exception &e) {
+			blog(LOG_WARNING, "[Lovense toys] scan error: %s",
+			     e.what());
+			std::unique_lock<std::mutex> lock(scan_mutex_);
+			scan_cv_.wait_for(lock, kRetryDelay, [this] {
+				return !running_.load();
+			});
+		}
+	}
+}
+
+void ToyManager::spawn_toy(SimpleBLE::Peripheral peripheral)
+{
+	auto toy = std::make_shared<Toy>(normalize_id(peripheral.address()));
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (toys_.count(toy->address()))
+			return;
+		toys_[toy->address()] = toy;
+	}
+	// Manager-side dead handler: holds the shared_ptr so the Toy survives
+	// its own disconnect callback, then unregisters.
+	toy->on_dead = [this, toy](const std::string &address) {
+		remove_toy(address, toy);
+	};
+	if (!toy->connect(peripheral)) {
+		remove_toy(toy->address(), toy);
+		return;
+	}
+}
+
+void ToyManager::remove_toy(const std::string &address,
+			    std::shared_ptr<Toy> keep_alive)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		toys_.erase(address);
+		connected_any_ = !toys_.empty();
+	}
+	(void)keep_alive; // destroyed on return, outside the callback frame
+}
+
+void ToyManager::reclaim_stale_links()
+{
+	// A toy that is not advertising while unmanaged is nearly always
+	// holding a stale BlueZ link from a previous session (bluetoothctl
+	// reports Connected: yes and the toy stays silent). Drop it and
+	// rescan — verified recovery. Never touch managed (healthy) toys.
+	// Cold start: known_addrs_ is empty, so ask BlueZ what IT holds.
+	std::vector<std::string> known;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		known = known_addrs_;
+		if (known.empty())
+			known = bluez_connected_lovense_addrs();
+	}
+	std::vector<std::string> targets;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (const std::string &addr : known) {
+			std::string key = addr;
+			// normalize: strip separators
+			std::string norm;
+			for (char c : key)
+				if (c != ':' && c != '-')
+					norm += (char)std::tolower(
+						(unsigned char)c);
+			if (!toys_.count(norm))
+				targets.push_back(addr);
+		}
+	}
+	for (const std::string &addr : targets) {
+		blog(LOG_INFO,
+		     "[Lovense toys] toy not advertising; dropping stale link to %s",
+		     addr.c_str());
+		run_bluetoothctl({"disconnect", addr});
+	}
+	if (!targets.empty()) {
+		std::unique_lock<std::mutex> lock(scan_mutex_);
+		scan_cv_.wait_for(lock, 1s, [this] { return !running_.load(); });
+	}
+}
+
+std::vector<std::string> ToyManager::bluez_connected_lovense_addrs()
+{
+	std::vector<std::string> out;
+	FILE *pipe = popen("bluetoothctl devices Connected 2>/dev/null", "r");
+	if (!pipe)
+		return out;
+	std::string blob;
+	char buf[256];
+	while (fgets(buf, sizeof(buf), pipe))
+		blob += buf;
 	pclose(pipe);
 	size_t pos = 0;
-	while ((pos = out.find(kNamePrefix, pos)) != std::string::npos) {
-		// Walk back to the "Device <addr> " prefix.
-		size_t line_start = out.rfind('\n', pos);
-		line_start = line_start == std::string::npos ? 0
-							     : line_start + 1;
-		if (out.compare(line_start, 7, "Device ") == 0) {
+	while ((pos = blob.find(kNamePrefix, pos)) != std::string::npos) {
+		size_t line_start = blob.rfind('\n', pos);
+		line_start = line_start == std::string::npos
+				     ? 0
+				     : line_start + 1;
+		if (blob.compare(line_start, 7, "Device ") == 0) {
 			size_t addr_start = line_start + 7;
-			size_t addr_end = out.find(' ', addr_start);
-			if (addr_end != std::string::npos && addr_end > pos)
-				return out.substr(addr_start,
-						  addr_end - addr_start);
+			size_t addr_end = blob.find(' ', addr_start);
+			if (addr_end != std::string::npos &&
+			    addr_end > addr_start)
+				out.push_back(blob.substr(
+					addr_start, addr_end - addr_start));
 		}
 		pos += 5;
 	}
-	return {};
+	return out;
 }
 
 } // namespace toy

@@ -8,7 +8,8 @@
 //   GET /Vibrate?v=<0-20>&t=<toyId>&date=<ms>   tip/test vibration
 //   GET /ws (websocket)                         control-link commands
 // All responses are {"code":200,"message":"ok","data":...}; /GetToys data is
-// a map keyed by toy id (BLE MAC, no separators, lowercase).
+// a map keyed by toy id (BLE MAC, no separators, lowercase) — one entry per
+// connected toy.
 //
 // This header is deliberately free of OBS dependencies: the same functions
 // serve the plugin and the unit tests.
@@ -22,16 +23,22 @@
 namespace lovense {
 namespace connectpc {
 
+// One connected toy as the protocol layer sees it.
+struct ToyInfo {
+	std::string id;    // BLE MAC without separators, lowercase
+	std::string model; // "Diamo" (from the advertised LVS-<model><n> name)
+	int battery = -1;  // percent, -1 unknown
+};
+
 // What the protocol handlers drive; toy::ToyManager implements it, tests
-// fake it.
+// fake it. Multi-toy by design: every command is routed by toy id.
 class ToyControl {
 public:
 	virtual ~ToyControl() = default;
-	virtual bool connected() const = 0;
-	virtual std::string toy_id() const = 0;
-	virtual std::string model() const = 0;
-	virtual int battery() const = 0; // percent, -1 unknown
-	virtual void set_level(int level) = 0;
+	virtual std::vector<ToyInfo> list() const = 0;
+	// Route a level to one toy; false when the id is unknown.
+	virtual bool set_level_for(const std::string &toy_id, int level) = 0;
+	virtual void stop_all() = 0;
 };
 
 // Control-link WS command -> (toy_id, level) pairs. Wire shape (captured

@@ -1,6 +1,8 @@
 #include <obs-module.h>
+#include <obs-frontend-api.h>
 
 #include "connect_server.hpp"
+#include "dock.hpp"
 #include "smart_server.hpp"
 #include "toy_ble.hpp"
 
@@ -79,6 +81,24 @@ protected:
 std::unique_ptr<EndpointServer> g_endpoint;
 std::unique_ptr<toy::ToyManager> g_toys;
 std::unique_ptr<connectpc::ConnectServer> g_connectpc;
+bool g_dock_added = false;
+
+// Docks must be created on the UI thread once the frontend is up; the
+// frontend owns (and destroys) the widget itself.
+void frontend_event(enum obs_frontend_event event, void *)
+{
+	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING || g_dock_added)
+		return;
+	if (!g_toys || !g_connectpc)
+		return;
+	auto *dock = new LovenseDock(
+		g_toys.get(), [] { return g_endpoint != nullptr; },
+		[] { return g_connectpc != nullptr; });
+	if (obs_frontend_add_dock_by_id("lovense-toys", "Lovense Toys", dock))
+		g_dock_added = true;
+	else
+		delete dock;
+}
 } // namespace
 
 bool obs_module_load(void)
@@ -97,7 +117,7 @@ bool obs_module_load(void)
 		endpoint->start();
 		g_endpoint = std::move(endpoint);
 
-		// Lovense Connect-PC emulation + BLE toy (replaces the
+		// Lovense Connect-PC emulation + BLE toys (replaces the
 		// lovense-pc-connect python service).
 		g_toys = std::make_unique<toy::ToyManager>();
 		g_connectpc = std::make_unique<connectpc::ConnectServer>();
@@ -110,6 +130,7 @@ bool obs_module_load(void)
 		} else {
 			g_toys->start();
 		}
+		obs_frontend_add_event_callback(frontend_event, nullptr);
 		return true;
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[Lovense endpoint] module startup failed: %s",
@@ -120,6 +141,9 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	obs_frontend_remove_event_callback(frontend_event, nullptr);
+	if (g_dock_added)
+		obs_frontend_remove_dock("lovense-toys");
 	if (g_connectpc) {
 		g_connectpc->stop();
 		g_connectpc.reset();

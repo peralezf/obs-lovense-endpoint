@@ -2,6 +2,7 @@
 // Build + run via the `test_connect` CMake target.
 #include <cassert>
 #include <iostream>
+#include <map>
 
 #include "connect_protocol.hpp"
 
@@ -9,24 +10,31 @@ using namespace lovense::connectpc;
 
 namespace {
 
-class FakeToy final : public ToyControl {
+class FakeToys final : public ToyControl {
 public:
-	bool connected() const override { return connected_; }
-	std::string toy_id() const override { return id_; }
-	std::string model() const override { return model_; }
-	int battery() const override { return battery_; }
-	void set_level(int level) override
+	std::vector<ToyInfo> list() const override { return toys_; }
+	bool set_level_for(const std::string &toy_id, int level) override
 	{
-		levels_.push_back(level);
-		last_level_ = level;
+		for (const ToyInfo &toy : toys_) {
+			if (toy.id == toy_id) {
+				levels_[toy_id] = level;
+				last_requested_ = toy_id;
+				return true;
+			}
+		}
+		return false;
+	}
+	void stop_all() override
+	{
+		for (const ToyInfo &toy : toys_)
+			levels_[toy.id] = 0;
+		stop_all_called_ = true;
 	}
 
-	bool connected_ = false;
-	std::string id_ = "debb5f0b03d3";
-	std::string model_ = "Diamo";
-	int battery_ = 84;
-	int last_level_ = -1;
-	std::vector<int> levels_;
+	std::vector<ToyInfo> toys_;
+	std::map<std::string, int> levels_;
+	std::string last_requested_;
+	bool stop_all_called_ = false;
 };
 
 const char *kControlCommand =
@@ -75,57 +83,85 @@ void test_parse_multi_toy()
 	std::cout << "parse_ws_command: multi-toy OK\n";
 }
 
-void test_gettoys()
+FakeToys two_toys()
 {
-	FakeToy toy;
-	std::string body;
-
-	toy.connected_ = false;
-	assert(handle_request("GET", "/GetToys?timestamp=1&from=camext", &toy,
-			      nullptr, body) == 200);
-	assert(body.find("\"data\":{}") != std::string::npos);
-
-	toy.connected_ = true;
-	assert(handle_request("GET", "/GetToys?timestamp=1", &toy, nullptr,
-			      body) == 200);
-	assert(body.find("debb5f0b03d3") != std::string::npos);
-	assert(body.find("\"battery\":84") != std::string::npos);
-	assert(body.find("\"toyType\":\"diamo\"") != std::string::npos);
-	std::cout << "GetToys OK\n";
+	FakeToys toys;
+	ToyInfo a;
+	a.id = "debb5f0b03d3";
+	a.model = "Diamo";
+	a.battery = 84;
+	ToyInfo b;
+	b.id = "aabbccddeeff";
+	b.model = "Lush";
+	b.battery = 91;
+	toys.toys_ = {a, b};
+	return toys;
 }
 
-void test_vibrate_and_stop()
+void test_gettoys_multi()
 {
-	FakeToy toy;
-	toy.connected_ = true;
+	FakeToys toys = two_toys();
+	std::string body;
+	assert(handle_request("GET", "/GetToys?timestamp=1&from=camext", &toys,
+			      nullptr, body) == 200);
+	assert(body.find("debb5f0b03d3") != std::string::npos);
+	assert(body.find("aabbccddeeff") != std::string::npos);
+	assert(body.find("\"battery\":84") != std::string::npos);
+	assert(body.find("\"battery\":91") != std::string::npos);
+	assert(body.find("\"toyType\":\"lush\"") != std::string::npos);
+
+	// No toys -> empty data map.
+	FakeToys none;
+	assert(handle_request("GET", "/GetToys", &none, nullptr, body) == 200);
+	assert(body.find("\"data\":{}") != std::string::npos);
+	std::cout << "GetToys multi OK\n";
+}
+
+void test_vibrate_routes_by_id()
+{
+	FakeToys toys = two_toys();
 	std::string body;
 
 	assert(handle_request("GET",
-			      "/Vibrate?v=5&t=debb5f0b03d3&date=1", &toy,
+			      "/Vibrate?v=5&t=debb5f0b03d3&date=1", &toys,
 			      nullptr, body) == 200);
-	assert(toy.last_level_ == 5);
+	assert(toys.levels_["debb5f0b03d3"] == 5);
+	assert(toys.levels_.count("aabbccddeeff") == 0); // untouched
 
-	// A foreign toy id must not drive our toy.
-	assert(handle_request("GET", "/Vibrate?v=9&t=aaaaaaaaaaaa", &toy,
-			      nullptr, body) == 200);
-	assert(toy.last_level_ == 5);
+	// Unknown id: acked but drives nobody.
+	std::string warned;
+	assert(handle_request("GET", "/Vibrate?v=9&t=ffffffffffff", &toys,
+			      [&](const std::string &m) { warned = m; },
+			      body) == 200);
+	assert(toys.levels_.size() == 1);
+	assert(warned.find("unknown toy") != std::string::npos);
+	std::cout << "Vibrate routing OK\n";
+}
 
-	assert(handle_request("GET", "/Stop", &toy, nullptr, body) == 200);
-	assert(toy.last_level_ == 0);
-	std::cout << "Vibrate/Stop OK\n";
+void test_stop_hits_every_toy()
+{
+	FakeToys toys = two_toys();
+	toys.levels_["debb5f0b03d3"] = 10;
+	toys.levels_["aabbccddeeff"] = 7;
+	std::string body;
+	assert(handle_request("GET", "/Stop", &toys, nullptr, body) == 200);
+	assert(toys.stop_all_called_);
+	assert(toys.levels_["debb5f0b03d3"] == 0);
+	assert(toys.levels_["aabbccddeeff"] == 0);
+	std::cout << "Stop all OK\n";
 }
 
 void test_usblist_and_404()
 {
-	FakeToy toy;
+	FakeToys toys;
 	std::string body;
-	assert(handle_request("GET", "/usbList?timestamp=1", &toy, nullptr,
+	assert(handle_request("GET", "/usbList?timestamp=1", &toys, nullptr,
 			      body) == 200);
 	assert(body.find("[]") != std::string::npos);
-	assert(handle_request("GET", "/nope", &toy, nullptr, body) == 404);
+	assert(handle_request("GET", "/nope", &toys, nullptr, body) == 404);
 
 	// OPTIONS preflight answers 200 with an empty object body.
-	assert(handle_request("OPTIONS", "/GetToys", &toy, nullptr, body) ==
+	assert(handle_request("OPTIONS", "/GetToys", &toys, nullptr, body) ==
 	       200);
 	std::cout << "usbList/404/OPTIONS OK\n";
 }
@@ -138,6 +174,7 @@ void test_null_toy_is_safe()
 	assert(body.find("\"data\":{}") != std::string::npos);
 	assert(handle_request("GET", "/Vibrate?v=5", nullptr, nullptr, body) ==
 	       200);
+	assert(handle_request("GET", "/Stop", nullptr, nullptr, body) == 200);
 	std::cout << "null toy OK\n";
 }
 
@@ -148,8 +185,9 @@ int main()
 	test_parse_control_command();
 	test_parse_rejects_noise();
 	test_parse_multi_toy();
-	test_gettoys();
-	test_vibrate_and_stop();
+	test_gettoys_multi();
+	test_vibrate_routes_by_id();
+	test_stop_hits_every_toy();
 	test_usblist_and_404();
 	test_null_toy_is_safe();
 	std::cout << "all connect-protocol tests passed\n";

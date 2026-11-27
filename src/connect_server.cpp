@@ -98,21 +98,15 @@ bool ConnectServer::start()
 			     parse_ws_command(msg->get_payload())) {
 				if (!toy)
 					continue;
-				std::string id = toy->toy_id();
-				if (!id.empty()) {
-					std::string target = cmd.first;
-					for (char &c : target)
-						c = static_cast<char>(
-							std::tolower(
-								static_cast<unsigned char>(
-									c)));
-					if (target != id)
-						continue;
-				}
-				blog(LOG_DEBUG,
-				     "[Lovense toys] control level %d",
-				     cmd.second);
-				toy->set_level(cmd.second);
+				if (toy->set_level_for(cmd.first,
+						       cmd.second))
+					blog(LOG_DEBUG,
+					     "[Lovense toys] %s control level %d",
+					     cmd.first.c_str(), cmd.second);
+				else
+					blog(LOG_DEBUG,
+					     "[Lovense toys] control for unknown toy %s",
+					     cmd.first.c_str());
 			}
 		});
 
