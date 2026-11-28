@@ -5,6 +5,7 @@
 #include <map>
 
 #include "connect_protocol.hpp"
+#include "toy_text.hpp"
 
 using namespace lovense::connectpc;
 
@@ -178,6 +179,21 @@ void test_null_toy_is_safe()
 	std::cout << "null toy OK\n";
 }
 
+void test_toy_text()
+{
+	using namespace lovense::toy;
+	// The v1.2.1 cold-start reclaim regression was a colonize() bug.
+	assert(normalize_id("DE:BB:5F:0B:03:D3") == "debb5f0b03d3");
+	assert(normalize_id("EB-A8-97-55-18-94") == "eba897551894");
+	assert(colonize("debb5f0b03d3") == "DE:BB:5F:0B:03:D3");
+	assert(colonize("eba897551894") == "EB:A8:97:55:18:94");
+	assert(colonize("EB:A8:97:55:18:94") == "EB:A8:97:55:18:94"); // passthrough
+	assert(colonize("short") == "short");
+	// Round trip: reclaim targets must be accepted by BlueZ.
+	assert(normalize_id(colonize("debb5f0b03d3")) == "debb5f0b03d3");
+	std::cout << "toy_text helpers OK\n";
+}
+
 } // namespace
 
 int main()
@@ -190,6 +206,7 @@ int main()
 	test_stop_hits_every_toy();
 	test_usblist_and_404();
 	test_null_toy_is_safe();
+	test_toy_text();
 	std::cout << "all connect-protocol tests passed\n";
 	return 0;
 }

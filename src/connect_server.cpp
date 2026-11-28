@@ -21,6 +21,10 @@ ConnectServer::ConnectServer() : impl_(new Impl)
 {
 	impl_->endpoint.init_asio();
 	impl_->endpoint.set_reuse_addr(true);
+	// Real control-link commands are tiny; a local process flooding 32 MB
+	// frames could starve the single asio thread (json parse + per-toy
+	// fan-out per message).
+	impl_->endpoint.set_max_message_size(64 * 1024);
 	impl_->endpoint.clear_access_channels(websocketpp::log::alevel::all);
 	impl_->endpoint.clear_error_channels(websocketpp::log::elevel::all);
 }
@@ -97,22 +101,30 @@ bool ConnectServer::start()
 	impl_->endpoint.set_message_handler(
 		[toy](websocketpp::connection_hdl,
 		      Impl::endpoint_type::message_ptr msg) {
-			if (msg->get_opcode() !=
-			    websocketpp::frame::opcode::text)
-				return;
-			for (const auto &cmd :
-			     parse_ws_command(msg->get_payload())) {
-				if (!toy)
-					continue;
-				if (toy->set_level_for(cmd.first,
-						       cmd.second))
-					blog(LOG_DEBUG,
-					     "[Lovense toys] %s control level %d",
-					     cmd.first.c_str(), cmd.second);
-				else
-					blog(LOG_DEBUG,
-					     "[Lovense toys] control for unknown toy %s",
-					     cmd.first.c_str());
+			try {
+				if (msg->get_opcode() !=
+				    websocketpp::frame::opcode::text)
+					return;
+				for (const auto &cmd : parse_ws_command(
+					     msg->get_payload())) {
+					if (!toy)
+						continue;
+					if (toy->set_level_for(cmd.first,
+							       cmd.second))
+						blog(LOG_DEBUG,
+						     "[Lovense toys] %s control level %d",
+						     cmd.first.c_str(),
+						     cmd.second);
+					else
+						blog(LOG_DEBUG,
+						     "[Lovense toys] control for unknown toy %s",
+						     cmd.first.c_str());
+				}
+			} catch (...) {
+				// Same rule as the HTTP handler: an escape
+				// would end the endpoint's asio run() loop.
+				blog(LOG_WARNING,
+				     "[Lovense toys] ws handler error");
 			}
 		});
 

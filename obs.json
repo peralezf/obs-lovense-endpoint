@@ -1,7 +1,7 @@
 {
   "name": "Lovense SmartCam Endpoint",
   "id": "obs-lovense-endpoint",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "lib": "obs-lovense-endpoint.so",
   "author": "Farida",
   "description": "OBS-local Lovense endpoint: SmartCam relay (11000), Connect-PC toy emulation (20010) + BLE toys, with a control dock",

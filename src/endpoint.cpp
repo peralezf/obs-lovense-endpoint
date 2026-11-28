@@ -88,6 +88,15 @@ std::atomic<bool> g_unloading{false};
 // frontend owns (and destroys) the widget itself.
 void frontend_event(enum obs_frontend_event event, void *)
 {
+	if (event == OBS_FRONTEND_EVENT_EXIT) {
+		// Remove while the frontend is provably alive; the
+		// obs_module_unload call below stays as a fallback.
+		if (g_dock_added) {
+			obs_frontend_remove_dock("lovense-toys");
+			g_dock_added = false;
+		}
+		return;
+	}
 	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING || g_dock_added)
 		return;
 	if (!g_toys || !g_connectpc)

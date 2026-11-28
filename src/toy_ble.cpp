@@ -1,4 +1,5 @@
 #include "toy_ble.hpp"
+#include "toy_text.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -21,6 +22,7 @@ constexpr auto kScanTimeout = 8s;
 constexpr auto kRetryDelay = 3s;
 constexpr auto kKeepaliveInterval = 20s;
 constexpr auto kWritePacing = 50ms;
+constexpr auto kErrorBackoff = 1s;
 constexpr auto kIdleScanInterval = 10s;
 constexpr const char *kNamePrefix = "LVS-"; // random-static MACs: match by name
 constexpr int kMaxLevel = 20;
@@ -67,34 +69,6 @@ std::string to_lower(const std::string &s)
 	for (char &c : out)
 		c = static_cast<char>(
 			std::tolower(static_cast<unsigned char>(c)));
-	return out;
-}
-
-std::string normalize_id(const std::string &address)
-{
-	std::string out;
-	for (char c : address)
-		if (c != ':' && c != '-')
-			out += static_cast<char>(
-				std::tolower(static_cast<unsigned char>(c)));
-	return out;
-}
-
-// "debb5f0b03d3" -> "DE:BB:5F:0B:03:D3" (bluetoothctl format).
-std::string colonize(const std::string &id)
-{
-	if (id.size() != 12)
-		return id;
-	std::string out;
-	for (size_t i = 0; i < id.size(); i += 2) {
-		if (i)
-			out += ':';
-		out += id.substr(i, 2);
-	}
-	// BlueZ device paths use the upper-case form of the address.
-	for (char &c : out)
-		c = static_cast<char>(
-			std::toupper(static_cast<unsigned char>(c)));
 	return out;
 }
 
@@ -175,17 +149,26 @@ bool Toy::connect(SimpleBLE::Peripheral peripheral)
 	try {
 		peripheral.set_callback_on_disconnected([this] {
 			auto self = shared_from_this(); // survive the callback
+			// Copy the callback under the lock: shutdown() may
+			// clear it concurrently, and invoking a std::function
+			// while another thread reassigns it is a data race.
+			std::function<void(const std::string &)> cb;
 			{
 				std::lock_guard<std::mutex> lock(mutex_);
 				peripheral_ = SimpleBLE::Peripheral();
 				have_peripheral_ = false;
 				state_.connected = false;
 				state_.level = 0;
+				cb = on_dead_;
 			}
 			blog(LOG_INFO, "[Lovense toys] %s disconnected",
 			     address_.c_str());
-			if (on_dead)
-				on_dead(address_);
+			// Invoked OUTSIDE the lock, and it must only
+			// unregister (never join/shutdown) — all SimpleBLE
+			// callbacks share one dispatch thread that also
+			// completes our in-flight GATT writes.
+			if (cb)
+				cb(address_);
 		});
 
 		// Service discovery can lag or stall on first contact (Lush129
@@ -277,14 +260,23 @@ bool Toy::connect(SimpleBLE::Peripheral peripheral)
 
 void Toy::shutdown()
 {
+	// Idempotent and concurrency-safe: the scanner thread, the reap
+	// drain and ToyManager::stop() can all end up here, and two
+	// concurrent join()s on the same std::thread are UB.
+	std::lock_guard<std::mutex> guard(shutdown_mutex_);
 	stop_ = true;
 	{
 		std::lock_guard<std::mutex> lock(level_mutex_);
 		level_dirty_ = true;
 	}
 	level_cv_.notify_all();
-	if (worker_.joinable())
-		worker_.join();
+	std::thread worker;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		worker = std::move(worker_);
+	}
+	if (worker.joinable())
+		worker.join();
 	SimpleBLE::Peripheral peripheral;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -302,7 +294,15 @@ void Toy::shutdown()
 	}
 	// Drop the manager callback: it holds a shared_ptr to this Toy, so
 	// without this the Toy (and its exited worker thread) would leak.
-	on_dead = nullptr;
+	std::lock_guard<std::mutex> lock(mutex_);
+	on_dead_ = nullptr;
+}
+
+void Toy::set_on_dead(
+	std::function<void(const std::string &address)> callback)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	on_dead_ = std::move(callback);
 }
 
 State Toy::snapshot() const
@@ -342,6 +342,7 @@ void Toy::worker_loop()
 			if (!state_.connected)
 				break;
 		}
+		const bool was_level_write = dirty;
 		try {
 			if (dirty) {
 				// Read the target under level_mutex_ together
@@ -378,15 +379,27 @@ void Toy::worker_loop()
 			// during a scan) must not kill the worker: an absent
 			// worker means the toy can never be stopped. Only a
 			// real disconnect ends the loop.
-			blog(LOG_WARNING, "[Lovense toys] %s worker error: %s",
-			     address_.c_str(), e.what());
+			auto now = std::chrono::steady_clock::now();
+			if (now - last_warn_ > 10s) {
+				last_warn_ = now;
+				blog(LOG_WARNING,
+				     "[Lovense toys] %s worker error: %s",
+				     address_.c_str(), e.what());
+			}
 			if (!snapshot().connected) {
 				blog(LOG_WARNING,
 				     "[Lovense toys] %s worker exiting (disconnected)",
 				     address_.c_str());
 				break;
 			}
-			std::this_thread::sleep_for(kWritePacing);
+			if (was_level_write) {
+				// The write may have been lost — retry it,
+				// otherwise a failed Vibrate:0 leaves the toy
+				// running until the next command arrives.
+				std::lock_guard<std::mutex> lock(level_mutex_);
+				level_dirty_ = true;
+			}
+			std::this_thread::sleep_for(kErrorBackoff);
 		}
 	}
 }
@@ -500,6 +513,8 @@ void ToyManager::stop()
 		for (auto &kv : toys_)
 			all.push_back(kv.second);
 		toys_.clear();
+		all.insert(all.end(), reap_.begin(), reap_.end());
+		reap_.clear();
 	}
 	for (auto &toy : all)
 		toy->shutdown();
@@ -635,8 +650,9 @@ void ToyManager::scan_loop()
 			}
 			for (auto &peripheral : candidates)
 				spawn_toy(peripheral);
+			reap_dead(); // join/shutdown off the dispatch thread
 
-			blog(LOG_INFO,
+			blog(LOG_DEBUG,
 			     "[Lovense toys] scan: %zu results, %zu toy(s) connected",
 			     results.size(), connected_count());
 
@@ -675,6 +691,7 @@ void ToyManager::spawn_toy(SimpleBLE::Peripheral peripheral)
 	}
 	if (!toy->connect(peripheral)) {
 		remove_toy(toy->address(), toy);
+		reap_dead();
 		return;
 	}
 	// Manager-side dead handler, set only AFTER a successful connect:
@@ -684,30 +701,48 @@ void ToyManager::spawn_toy(SimpleBLE::Peripheral peripheral)
 	// mid-connect and orphan it if a later cycle succeeded. The
 	// callback captures the shared_ptr to keep the Toy alive through
 	// its own callback.
-	toy->on_dead = [this, toy](const std::string &address) {
+	toy->set_on_dead([this, toy](const std::string &address) {
 		remove_toy(address, toy);
-	};
+	});
 	if (!toy->snapshot().connected) {
 		// Raced: the toy dropped between connect() and callback
 		// registration — no callback will fire, so clean up here.
 		remove_toy(toy->address(), toy);
+		reap_dead();
 	}
 }
 
 void ToyManager::remove_toy(const std::string &address,
 			    std::shared_ptr<Toy> keep_alive)
 {
-	// Shut the toy down first: joins its worker, drops the BLE link if
-	// any, and clears on_dead — whose lambda holds a shared_ptr, so
-	// without this every disconnected toy would leak forever.
-	if (keep_alive)
-		keep_alive->shutdown();
+	// Unregister + park for reaping only. This runs on the SimpleBLE
+	// dispatch thread, which is ALSO the thread that completes in-flight
+	// GATT writes — calling shutdown()/join() here could deadlock for up
+	// to 30 s (a worker write waiting for a reply this thread must
+	// deliver). The scanner thread reaps (shutdown + join) instead, and
+	// reaping is what clears on_dead_ (which holds a shared_ptr — the
+	// alternative is leaking every disconnected toy).
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		toys_.erase(address);
 		connected_any_ = !toys_.empty();
+		if (keep_alive)
+			reap_.push_back(std::move(keep_alive));
 	}
-	(void)keep_alive; // destroyed on return, outside the callback frame
+}
+
+void ToyManager::reap_dead()
+{
+	// Runs on the scanner thread only (or after the scanner is joined in
+	// stop()): shutdown() may block on joins and GATT timeouts, which is
+	// exactly why the dispatch thread must never end up here.
+	std::vector<std::shared_ptr<Toy>> dead;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		dead.swap(reap_);
+	}
+	for (auto &toy : dead)
+		toy->shutdown();
 }
 
 void ToyManager::reclaim_stale_links()
@@ -737,11 +772,13 @@ void ToyManager::reclaim_stale_links()
 						(unsigned char)c);
 			if (toys_.count(norm))
 				continue; // managed (healthy) toy
-			// bluetoothctl wants the colon format; known_addrs_
-			// stores the normalized (toy-id) form.
-			if (norm.size() == 12 && addr.size() == 12)
+			// bluetoothctl wants the colon format. known_addrs_
+			// stores the normalized form; the cold-start list
+			// from BlueZ is already colon-form (normalizing it
+			// keeps the lookup key consistent either way).
+			if (norm.size() == 12)
 				norm = colonize(norm);
-			targets.push_back(norm.empty() ? addr : norm);
+			targets.push_back(norm);
 		}
 	}
 	for (const std::string &addr : targets) {

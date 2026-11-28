@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <map>
@@ -52,9 +53,11 @@ public:
 	State snapshot() const;
 	void set_level(int level); // coalesced, latest wins
 
-	// Called from a SimpleBLE thread when the link drops; the manager
-	// unregisters the toy. The manager keeps the shared_ptr alive.
-	std::function<void(const std::string &address)> on_dead;
+	// Set by the manager AFTER a successful connect; called from a
+	// SimpleBLE thread when the link drops. Must only unregister — never
+	// join/shutdown (single dispatch thread, see toy_ble.cpp).
+	void set_on_dead(
+		std::function<void(const std::string &address)> callback);
 
 private:
 	void worker_loop(); // keepalive + coalesced vibration writer
@@ -69,7 +72,10 @@ private:
 	bool have_peripheral_ = false;
 	std::string notify_buffer_;
 	size_t family_ = 0; // index into kFamilies (set during connect)
+	std::function<void(const std::string &address)> on_dead_;
+	std::chrono::steady_clock::time_point last_warn_{};
 
+	std::mutex shutdown_mutex_; // serializes shutdown() calls
 	std::atomic<bool> stop_{false};
 	int target_level_ = 0;
 	bool level_dirty_ = false;
@@ -103,6 +109,7 @@ public:
 
 private:
 	void scan_loop();
+	void reap_dead();
 	void spawn_toy(SimpleBLE::Peripheral peripheral);
 	void remove_toy(const std::string &address,
 			std::shared_ptr<Toy> keep_alive);
@@ -114,6 +121,9 @@ private:
 	mutable std::mutex mutex_;
 	// key: normalized address == toy id
 	std::map<std::string, std::shared_ptr<Toy>> toys_;
+	// Toys awaiting shutdown(); drained by the scanner thread — never on
+	// the SimpleBLE dispatch thread (deadlock, see remove_toy).
+	std::vector<std::shared_ptr<Toy>> reap_;
 	std::vector<std::string> known_addrs_; // for stale-link reclaim
 	bool connected_any_ = false;
 
