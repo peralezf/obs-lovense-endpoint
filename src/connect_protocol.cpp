@@ -53,41 +53,59 @@ std::string lower(const std::string &s)
 }
 
 // "https://extension.lovense.com/path?q=1" -> "https://extension.lovense.com".
-// Non-URL input yields an empty string.
+// Returns "" when the value is not a URL at all (a bare host, the literal
+// "null" that sandboxed iframes send, "data:...", ...), so the caller can
+// tell "no header" apart from "header that cannot be trusted".
 std::string origin_of(const std::string &url)
 {
 	std::string s = lower(url);
+	size_t first = s.find_first_not_of(" \t");
+	size_t last = s.find_last_not_of(" \t");
+	if (first == std::string::npos)
+		return {};
+	s = s.substr(first, last - first + 1);
 	size_t scheme = s.find("://");
 	if (scheme == std::string::npos)
 		return {};
 	size_t slash = s.find('/', scheme + 3);
-	return slash == std::string::npos ? s : s.substr(0, slash);
+	if (slash != std::string::npos)
+		s.resize(slash);
+	// Default ports are the same origin: https://host:443 == https://host.
+	if (s.rfind("https://", 0) == 0 && s.size() > 12 &&
+	    s.compare(s.size() - 4, 4, ":443") == 0)
+		s.resize(s.size() - 4);
+	else if (s.rfind("http://", 0) == 0 && s.size() > 10 &&
+		 s.compare(s.size() - 3, 3, ":80") == 0)
+		s.resize(s.size() - 3);
+	return s;
 }
+
+constexpr const char *kExtensionOrigin = "https://extension.lovense.com";
 
 bool is_allowed_origin(const std::string &origin)
 {
-	if (origin.empty()) // no Origin/Referer: not a browser page
-		return true;
-	if (origin.rfind("chrome-extension://", 0) == 0)
-		return true;
-	return origin == "https://extension.lovense.com";
+	return origin == kExtensionOrigin ||
+	       origin.rfind("chrome-extension://", 0) == 0;
 }
 
 constexpr int kMaxLevel = 20;
 
-// /Vibrate?v= is documented as 0-20. Only a plain decimal is accepted;
-// anything else collapses to 0 (fail safe: stop), so a malformed or hostile
-// request can never leave a toy running. Numeric overflow is out of range and
-// therefore clamps to the maximum.
+// /Vibrate?v= is documented as 0-20. Digits only, clamped to the range (so a
+// huge value cannot exceed the maximum); anything else collapses to 0, which
+// is the fail-safe direction — a malformed request stops the toy rather than
+// leaving it running.
 int parse_level(const std::string &v)
 {
-	if (v.empty() || v.size() > 4)
+	if (v.empty())
 		return 0;
 	int value = 0;
 	for (char c : v) {
 		if (!std::isdigit(static_cast<unsigned char>(c)))
 			return 0;
-		value = value * 10 + (c - '0');
+		// Stop accumulating past the maximum: cannot overflow, and
+		// the result still clamps.
+		if (value <= kMaxLevel)
+			value = value * 10 + (c - '0');
 	}
 	return value > kMaxLevel ? kMaxLevel : value;
 }
@@ -153,8 +171,17 @@ parse_ws_command(const std::string &text)
 bool request_origin_allowed(const std::string &origin,
 			    const std::string &referer)
 {
-	return is_allowed_origin(origin_of(origin)) &&
-	       is_allowed_origin(origin_of(referer));
+	// Absent header: not a browser page (OBS, curl, scripts). A header that
+	// is present but does not parse as a URL ("null", a bare host,
+	// "data:...") fails closed — that is what a sandboxed iframe or a
+	// local file sends, and it can carry a hostile page's intent.
+	auto allowed = [](const std::string &header) {
+		if (header.empty())
+			return true;
+		const std::string origin = origin_of(header);
+		return !origin.empty() && is_allowed_origin(origin);
+	};
+	return allowed(origin) && allowed(referer);
 }
 
 int handle_request(const std::string &method, const std::string &resource,

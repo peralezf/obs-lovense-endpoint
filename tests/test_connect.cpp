@@ -1,5 +1,10 @@
 // Unit tests for the Connect-PC protocol logic (no BLE, no OBS, no sockets).
 // Build + run via the `test_connect` CMake target.
+// The tests use assert(), and the release build types define NDEBUG, which
+// would compile every check away and let a broken implementation "pass".
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <iostream>
 #include <map>
@@ -206,9 +211,21 @@ void test_origin_gate()
 	// A page the user visits must not be able to drive a toy.
 	assert(!request_origin_allowed("https://evil.example", ""));
 	assert(!request_origin_allowed("", "https://evil.example/x"));
-	assert(!request_origin_allowed("null", ""));
 	assert(!request_origin_allowed("https://extension.lovense.com.evil",
 				       ""));
+	// Fail closed on headers that do not parse: sandboxed iframes and
+	// file:// or data: pages send these.
+	assert(!request_origin_allowed("null", ""));
+	assert(!request_origin_allowed("NULL", ""));
+	assert(!request_origin_allowed("evil.example", ""));
+	assert(!request_origin_allowed("", "evil.example/x"));
+	assert(!request_origin_allowed("data:text/html,x", ""));
+	// Legitimate variants of the extension origin stay allowed.
+	assert(request_origin_allowed("https://extension.lovense.com/", ""));
+	assert(request_origin_allowed("HTTPS://EXTENSION.LOVENSE.COM", ""));
+	assert(request_origin_allowed("https://extension.lovense.com:443",
+				      ""));
+	assert(request_origin_allowed(" https://extension.lovense.com\t", ""));
 	std::cout << "origin gate OK\n";
 }
 
@@ -219,23 +236,30 @@ void test_vibrate_level_parsing()
 	const std::string id = "debb5f0b03d3";
 
 	handle_request("GET", "/Vibrate?v=7&t=" + id, &toys, nullptr, body);
-	assert(toys.levels_[id] == 7);
+	// A handler that does nothing must not satisfy these: look the entry up
+	// instead of letting operator[] default-insert 0.
+	auto level_of = [&toys](const std::string &toy_id) {
+		auto it = toys.levels_.find(toy_id);
+		assert(it != toys.levels_.end());
+		return it->second;
+	};
+	assert(level_of(id) == 7);
 	// Numeric but out of range clamps to the maximum.
 	handle_request("GET", "/Vibrate?v=99999999&t=" + id, &toys, nullptr,
 		       body);
-	assert(toys.levels_[id] == 20);
-	// Absurdly long input is rejected wholesale rather than parsed.
+	assert(level_of(id) == 20);
+	// An absurdly long number is still a number: it clamps, no overflow.
 	handle_request("GET", "/Vibrate?v=" + std::string(400, '9') + "&t=" + id,
 		       &toys, nullptr, body);
-	assert(toys.levels_[id] == 0);
+	assert(level_of(id) == 20);
 	// Garbage fails safe to stop, so a malformed request cannot leave a
 	// toy running.
 	handle_request("GET", "/Vibrate?v=12abc&t=" + id, &toys, nullptr, body);
-	assert(toys.levels_[id] == 0);
+	assert(level_of(id) == 0);
 	handle_request("GET", "/Vibrate?v=-5&t=" + id, &toys, nullptr, body);
-	assert(toys.levels_[id] == 0);
+	assert(level_of(id) == 0);
 	handle_request("GET", "/Vibrate?v=nan&t=" + id, &toys, nullptr, body);
-	assert(toys.levels_[id] == 0);
+	assert(level_of(id) == 0);
 	std::cout << "Vibrate level parsing OK\n";
 }
 

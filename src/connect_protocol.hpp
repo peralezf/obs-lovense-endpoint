@@ -51,8 +51,9 @@ parse_ws_command(const std::string &text);
 
 // True when a request's Origin/Referer belongs to the Lovense Cam extension,
 // or when neither header is present (non-browser clients: OBS, curl, tests).
-// Anything else is a cross-site request from an arbitrary web page, which
-// must not be able to drive a toy just because it can reach 127.0.0.1.
+// A present-but-unparseable header ("null", a bare host, "data:") fails
+// closed: sandboxed iframes and local files send those, and a web page must
+// not be able to drive a toy just because it can reach 127.0.0.1.
 bool request_origin_allowed(const std::string &origin,
 			    const std::string &referer);
 

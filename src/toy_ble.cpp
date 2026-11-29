@@ -763,7 +763,6 @@ void ToyManager::reclaim_stale_links()
 	// holding a stale BlueZ link from a previous session (bluetoothctl
 	// reports Connected: yes and the toy stays silent). Drop it and
 	// rescan — verified recovery. Never touch managed (healthy) toys.
-	// Cold start: known_addrs_ is empty, so ask BlueZ what IT holds.
 	// Cold start: known_addrs_ is empty, so ask BlueZ what IT holds. The
 	// popen takes tens of milliseconds and must not run under the lock —
 	// that would stall /GetToys, /Vibrate and the dock behind it.

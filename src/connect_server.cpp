@@ -50,6 +50,14 @@ bool ConnectServer::start()
 			try {
 				auto con =
 					impl_->endpoint.get_con_from_hdl(hdl);
+				const std::string origin =
+					con->get_request().get_header(
+						"Origin");
+				const std::string referer =
+					con->get_request().get_header(
+						"Referer");
+				const bool origin_ok = request_origin_allowed(
+					origin, referer);
 				std::string upgrade = con->get_request().get_header(
 					"Upgrade");
 				for (char &c : upgrade)
@@ -58,18 +66,27 @@ bool ConnectServer::start()
 							static_cast<unsigned char>(
 								c)));
 				if (upgrade.find("websocket") !=
-				    std::string::npos)
-					return; // let the WS handshake proceed
+				    std::string::npos) {
+					// The control-link socket drives toys
+					// directly, so the handshake needs the
+					// same gate as HTTP: CORS does not cover
+					// websockets at all. Answering 403 here
+					// aborts the upgrade.
+					if (!origin_ok) {
+						con->set_status(
+							websocketpp::http::status_code::
+								value(403));
+						con->set_body(
+							"{\"code\":403,\"message\":\"forbidden origin\"}");
+						blog(LOG_DEBUG,
+						     "[Lovense toys] rejected cross-origin websocket from %s",
+						     origin.c_str());
+					}
+					return; // otherwise let the WS handshake proceed
+				}
 				std::string body;
 				int status;
-				const std::string origin =
-					con->get_request().get_header(
-						"Origin");
-				const std::string referer =
-					con->get_request().get_header(
-						"Referer");
-				if (!request_origin_allowed(origin,
-							    referer)) {
+				if (!origin_ok) {
 					// A web page the user visited must
 					// not be able to vibrate a toy: CORS
 					// does not block the request itself,
@@ -101,22 +118,21 @@ bool ConnectServer::start()
 				// The extension fetches from
 				// https://extension.lovense.com, so it needs
 				// an origin grant. Echo the requesting origin
-				// instead of "*" so no other page can read the
-				// replies.
-				if (!origin.empty()) {
+				// instead of "*", and only on allowed
+				// requests, so no other page can read either
+				// a reply or a rejection.
+				if (origin_ok && !origin.empty()) {
 					con->append_header(
 						"Access-Control-Allow-Origin",
 						origin);
 					con->append_header("Vary", "Origin");
+					con->append_header(
+						"Access-Control-Allow-Headers",
+						"*");
+					con->append_header(
+						"Access-Control-Allow-Methods",
+						"GET,POST,OPTIONS");
 				}
-				con->append_header("Access-Control-Allow-Headers",
-						   "*");
-				con->append_header("Access-Control-Allow-Methods",
-						   "GET,POST,OPTIONS");
-				con->append_header("Access-Control-Allow-Headers",
-						   "*");
-				con->append_header("Access-Control-Allow-Methods",
-						   "GET,POST,OPTIONS");
 			} catch (const std::exception &e) {
 				blog(LOG_WARNING,
 				     "[Lovense toys] http handler error: %s",
