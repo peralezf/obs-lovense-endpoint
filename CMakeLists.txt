@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(obs-lovense-endpoint VERSION 1.2.3 LANGUAGES C CXX)
+project(obs-lovense-endpoint VERSION 1.2.4 LANGUAGES C CXX)
 
 if(POLICY CMP0167)
   cmake_policy(SET CMP0167 NEW)

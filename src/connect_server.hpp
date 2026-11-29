@@ -23,7 +23,6 @@ public:
 	ConnectServer &operator=(const ConnectServer &) = delete;
 
 	void set_toy(ToyControl *toy);
-	void set_port(int port) { port_ = port; }
 
 	// Bind + serve in a background thread. Returns false (with a logged
 	// reason) when the port cannot be bound.
@@ -33,7 +32,6 @@ public:
 private:
 	struct Impl;
 	std::unique_ptr<Impl> impl_;
-	ToyControl *toy_ = nullptr;
 	int port_ = 20010;
 	std::atomic<bool> running_{false};
 	std::thread worker_;

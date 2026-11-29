@@ -299,12 +299,17 @@ struct WsServer::Impl {
 			}
 			try {
 				std::string app_data;
+				// Copy the hook under the lock, then fire it
+				// unlocked (same pattern as notify_dispatch:
+				// the hook may re-enter broadcast paths).
+				std::function<std::string()> hook;
 				{
 					std::lock_guard<std::mutex> lock(
 						mutex);
-					if (pack_105_hook)
-						app_data = pack_105_hook();
+					hook = pack_105_hook;
 				}
+				if (hook)
+					app_data = hook();
 				conn->send(ws::EncryptionAES(
 					pack_105(conn->id, app_data)));
 			} catch (...) {
@@ -371,13 +376,16 @@ WsServer::WsServer() : impl_(new Impl)
 			}
 			try {
 				std::string app_data;
+				// Copy the hook under the lock, then fire it
+				// unlocked (same pattern as notify_dispatch).
+				std::function<std::string()> hook;
 				{
 					std::lock_guard<std::mutex> lock(
 						impl_->mutex);
-					if (impl_->pack_105_hook)
-						app_data =
-							impl_->pack_105_hook();
+					hook = impl_->pack_105_hook;
 				}
+				if (hook)
+					app_data = hook();
 				conn->send(ws::EncryptionAES(
 					pack_105(id, app_data)));
 			} catch (...) {

@@ -89,7 +89,7 @@ The renderer and extension may connect in either order. Port `11000` must be ava
 
 - Linux x86_64 or ARM64
 - OBS Studio development files, including the `libobs` CMake package
-- CMake 3.16 or newer, a C++17 compiler, and Make
+- CMake 3.21 or newer, a C++17 compiler, and Make
 - OpenSSL, Boost.Asio headers, websocketpp headers, and nlohmann-json headers
 
 The plugin and installer were tested with OBS Studio 33.0.0 on Arch Linux. Other distributions need the same development headers and an OBS plugin ABI compatible with their installed runtime. Flatpak OBS is not covered by the default install path or this build.

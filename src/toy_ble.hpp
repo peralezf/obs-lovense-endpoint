@@ -74,6 +74,7 @@ private:
 	size_t family_ = 0; // index into kFamilies (set during connect)
 	std::function<void(const std::string &address)> on_dead_;
 	std::chrono::steady_clock::time_point last_warn_{};
+	int write_failures_ = 0; // consecutive failed worker cycles
 
 	std::mutex shutdown_mutex_; // serializes shutdown() calls
 	std::atomic<bool> stop_{false};
@@ -125,6 +126,11 @@ private:
 	// the SimpleBLE dispatch thread (deadlock, see remove_toy).
 	std::vector<std::shared_ptr<Toy>> reap_;
 	std::vector<std::string> known_addrs_; // for stale-link reclaim
+	// Last stale-link reclaim attempt per address: without it a
+	// powered-off toy is re-targeted (fork + log) every cycle. Guarded
+	// by mutex_.
+	std::map<std::string, std::chrono::steady_clock::time_point>
+		reclaim_attempts_;
 	bool connected_any_ = false;
 
 	std::atomic<bool> running_{false};

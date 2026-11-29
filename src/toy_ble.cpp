@@ -26,6 +26,9 @@ constexpr auto kErrorBackoff = 1s;
 constexpr auto kIdleScanInterval = 10s;
 constexpr const char *kNamePrefix = "LVS-"; // random-static MACs: match by name
 constexpr int kMaxLevel = 20;
+// A hung link never delivers the disconnect signal; after this many
+// consecutive failed worker cycles the link is given up on entirely.
+constexpr int kMaxWriteFailures = 5;
 
 // Lovense GATT families: legacy toys use 5230xxxxx (Diamo04), newer
 // generations use 5330xxxxx (Lush129). Same structure, same ASCII protocol.
@@ -153,16 +156,23 @@ bool Toy::connect(SimpleBLE::Peripheral peripheral)
 			// clear it concurrently, and invoking a std::function
 			// while another thread reassigns it is a data race.
 			std::function<void(const std::string &)> cb;
+			bool was_connected;
 			{
 				std::lock_guard<std::mutex> lock(mutex_);
+				was_connected = state_.connected;
 				peripheral_ = SimpleBLE::Peripheral();
 				have_peripheral_ = false;
 				state_.connected = false;
 				state_.level = 0;
 				cb = on_dead_;
 			}
-			blog(LOG_INFO, "[Lovense toys] %s disconnected",
-			     address_.c_str());
+			// The connect-retry cycles fire this callback for a
+			// toy that never got connected; only report a real
+			// drop.
+			if (was_connected)
+				blog(LOG_INFO,
+				     "[Lovense toys] %s disconnected",
+				     address_.c_str());
 			// Invoked OUTSIDE the lock, and it must only
 			// unregister (never join/shutdown) — all SimpleBLE
 			// callbacks share one dispatch thread that also
@@ -234,10 +244,14 @@ bool Toy::connect(SimpleBLE::Peripheral peripheral)
 			state_.level = 0;
 			notify_buffer_.clear();
 		}
+		// Same survival pattern as the disconnect callback: the
+		// dispatch thread may still be inside this lambda when the
+		// last owner drops the Toy.
+		auto self = shared_from_this(); // survive the callback
 		peripheral.notify(kFamilies[family].service,
 				  kFamilies[family].notify_char,
-				  [this](SimpleBLE::ByteArray payload) {
-					  on_notify(std::string(
+				  [self](SimpleBLE::ByteArray payload) {
+					  self->on_notify(std::string(
 						  payload.begin(),
 						  payload.end()));
 				  });
@@ -374,6 +388,7 @@ void Toy::worker_loop()
 			} else {
 				write("Battery;"); // keepalive + battery
 			}
+			write_failures_ = 0;
 		} catch (const std::exception &e) {
 			// A transient GATT error (e.g. BlueZ "In Progress"
 			// during a scan) must not kill the worker: an absent
@@ -398,6 +413,30 @@ void Toy::worker_loop()
 				// running until the next command arrives.
 				std::lock_guard<std::mutex> lock(level_mutex_);
 				level_dirty_ = true;
+			}
+			// A hung link never fires the disconnect callback:
+			// the worker would retry writes forever while the toy
+			// stays managed (blocked from re-spawn AND skipped by
+			// stale-link reclaim). Give up on the link after
+			// kMaxWriteFailures consecutive failed cycles, using
+			// the same dead path as the disconnect callback —
+			// unregister + park for reaping, never join/shutdown
+			// (the worker must not join itself; the scanner reaps).
+			if (++write_failures_ >= kMaxWriteFailures) {
+				blog(LOG_WARNING,
+				     "[Lovense toys] %s link dead after %d failed write cycles",
+				     address_.c_str(), write_failures_);
+				std::function<void(const std::string &)> cb;
+				{
+					std::lock_guard<std::mutex> lock(
+						mutex_);
+					state_.connected = false;
+					state_.level = 0;
+					cb = on_dead_;
+				}
+				if (cb)
+					cb(address_);
+				break;
 			}
 			std::this_thread::sleep_for(kErrorBackoff);
 		}
@@ -776,6 +815,16 @@ void ToyManager::reclaim_stale_links()
 	std::vector<std::string> targets;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
+		// Prune stale throttle entries so the map cannot grow
+		// without bound.
+		const auto now = std::chrono::steady_clock::now();
+		for (auto it = reclaim_attempts_.begin();
+		     it != reclaim_attempts_.end();) {
+			if (now - it->second > 1h)
+				it = reclaim_attempts_.erase(it);
+			else
+				++it;
+		}
 		for (const std::string &addr : known) {
 			std::string key = addr;
 			// normalize: strip separators
@@ -786,6 +835,15 @@ void ToyManager::reclaim_stale_links()
 						(unsigned char)c);
 			if (toys_.count(norm))
 				continue; // managed (healthy) toy
+			// Per-address throttle: a powered-off toy never
+			// re-advertises, so re-targeting it every cycle
+			// would fork bluetoothctl and log forever. One
+			// disconnect attempt per address per minute.
+			auto attempt = reclaim_attempts_.find(norm);
+			if (attempt != reclaim_attempts_.end() &&
+			    now - attempt->second < 60s)
+				continue;
+			reclaim_attempts_[norm] = now;
 			// bluetoothctl wants the colon format. known_addrs_
 			// stores the normalized form; the cold-start list
 			// from BlueZ is already colon-form (normalizing it
