@@ -328,6 +328,11 @@ WsServer::WsServer() : impl_(new Impl)
 {
 	impl_->endpoint.init_asio();
 	impl_->endpoint.set_reuse_addr(true);
+	// SmartCam frames are small JSON control messages. The websocketpp
+	// default is 32 MB per frame, decrypted and JSON-parsed on the asio
+	// thread — cap it like the 20010 endpoint to keep a hostile or broken
+	// local client from stalling the relay.
+	impl_->endpoint.set_max_message_size(64 * 1024);
 	impl_->endpoint.clear_access_channels(websocketpp::log::alevel::all);
 	impl_->endpoint.clear_error_channels(websocketpp::log::elevel::all);
 
@@ -610,6 +615,7 @@ WssServer::WssServer(const std::string &cer_path,
 		impl_->private_key.assign(
 			(const char *)private_key.data(), private_key.size());
 	impl_->endpoint.init_asio();
+	impl_->endpoint.set_max_message_size(64 * 1024);
 	impl_->endpoint.clear_access_channels(websocketpp::log::alevel::all);
 	impl_->endpoint.clear_error_channels(websocketpp::log::elevel::all);
 	Impl *self = impl_.get();

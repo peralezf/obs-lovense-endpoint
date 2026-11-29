@@ -61,26 +61,58 @@ bool ConnectServer::start()
 				    std::string::npos)
 					return; // let the WS handshake proceed
 				std::string body;
-				int status = handle_request(
-					con->get_request().get_method(),
-					con->get_resource(), toy,
-					[](const std::string &message) {
-						blog(LOG_WARNING,
-						     "[Lovense toys] %s",
-						     message.c_str());
-					},
-					body);
+				int status;
+				const std::string origin =
+					con->get_request().get_header(
+						"Origin");
+				const std::string referer =
+					con->get_request().get_header(
+						"Referer");
+				if (!request_origin_allowed(origin,
+							    referer)) {
+					// A web page the user visited must
+					// not be able to vibrate a toy: CORS
+					// does not block the request itself,
+					// only reading the reply.
+					status = 403;
+					body = "{\"code\":403,\"message\":"
+					       "\"forbidden origin\"}";
+					blog(LOG_DEBUG,
+					     "[Lovense toys] rejected cross-origin %s from %s",
+					     con->get_resource().c_str(),
+					     origin.c_str());
+				} else {
+					status = handle_request(
+						con->get_request().get_method(),
+						con->get_resource(), toy,
+						[](const std::string &message) {
+							blog(LOG_WARNING,
+							     "[Lovense toys] %s",
+							     message.c_str());
+						},
+						body);
+				}
 				con->set_status(
 					websocketpp::http::status_code::value(
 						status));
 				con->set_body(body);
-				// The extension fetches from
-				// https://extension.lovense.com, so CORS
-				// headers are required on every reply.
 				con->append_header("Content-Type",
 						   "application/json");
-				con->append_header("Access-Control-Allow-Origin",
+				// The extension fetches from
+				// https://extension.lovense.com, so it needs
+				// an origin grant. Echo the requesting origin
+				// instead of "*" so no other page can read the
+				// replies.
+				if (!origin.empty()) {
+					con->append_header(
+						"Access-Control-Allow-Origin",
+						origin);
+					con->append_header("Vary", "Origin");
+				}
+				con->append_header("Access-Control-Allow-Headers",
 						   "*");
+				con->append_header("Access-Control-Allow-Methods",
+						   "GET,POST,OPTIONS");
 				con->append_header("Access-Control-Allow-Headers",
 						   "*");
 				con->append_header("Access-Control-Allow-Methods",

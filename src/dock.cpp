@@ -36,6 +36,11 @@ LovenseDock::LovenseDock(toy::ToyManager *toys, std::function<bool()> alive,
 	root->addStretch(1);
 
 	connect(stop_all_, &QPushButton::clicked, this, [this] {
+		// refresh() is alive_-guarded; a deferred click must be too,
+		// or it can dereference a ToyManager that obs_module_unload()
+		// already reset.
+		if (alive_ && !alive_())
+			return;
 		if (toys_)
 			toys_->stop_all();
 	});
@@ -147,6 +152,8 @@ void LovenseDock::sync_rows()
 		const std::string id = state.id;
 		connect(slider, &QSlider::valueChanged, this,
 			[this, id](int value) {
+				if (alive_ && !alive_())
+					return;
 				if (toys_)
 					toys_->set_level_for(id, value);
 			});

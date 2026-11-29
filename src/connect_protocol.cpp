@@ -52,6 +52,46 @@ std::string lower(const std::string &s)
 	return out;
 }
 
+// "https://extension.lovense.com/path?q=1" -> "https://extension.lovense.com".
+// Non-URL input yields an empty string.
+std::string origin_of(const std::string &url)
+{
+	std::string s = lower(url);
+	size_t scheme = s.find("://");
+	if (scheme == std::string::npos)
+		return {};
+	size_t slash = s.find('/', scheme + 3);
+	return slash == std::string::npos ? s : s.substr(0, slash);
+}
+
+bool is_allowed_origin(const std::string &origin)
+{
+	if (origin.empty()) // no Origin/Referer: not a browser page
+		return true;
+	if (origin.rfind("chrome-extension://", 0) == 0)
+		return true;
+	return origin == "https://extension.lovense.com";
+}
+
+constexpr int kMaxLevel = 20;
+
+// /Vibrate?v= is documented as 0-20. Only a plain decimal is accepted;
+// anything else collapses to 0 (fail safe: stop), so a malformed or hostile
+// request can never leave a toy running. Numeric overflow is out of range and
+// therefore clamps to the maximum.
+int parse_level(const std::string &v)
+{
+	if (v.empty() || v.size() > 4)
+		return 0;
+	int value = 0;
+	for (char c : v) {
+		if (!std::isdigit(static_cast<unsigned char>(c)))
+			return 0;
+		value = value * 10 + (c - '0');
+	}
+	return value > kMaxLevel ? kMaxLevel : value;
+}
+
 json toy_entry(const ToyInfo &toy)
 {
 	json entry;
@@ -110,6 +150,13 @@ parse_ws_command(const std::string &text)
 	return out;
 }
 
+bool request_origin_allowed(const std::string &origin,
+			    const std::string &referer)
+{
+	return is_allowed_origin(origin_of(origin)) &&
+	       is_allowed_origin(origin_of(referer));
+}
+
 int handle_request(const std::string &method, const std::string &resource,
 		   ToyControl *toy,
 		   const std::function<void(const std::string &)> &warn,
@@ -135,14 +182,7 @@ int handle_request(const std::string &method, const std::string &resource,
 		return 200;
 	}
 	if (path == "/vibrate") {
-		int level = 0;
-		try {
-			std::string v = query_value(resource, "v");
-			if (!v.empty())
-				level = std::stoi(v);
-		} catch (...) {
-			level = 0;
-		}
+		int level = parse_level(query_value(resource, "v"));
 		std::string target = lower(query_value(resource, "t"));
 		if (toy) {
 			if (target.empty()) {

@@ -49,6 +49,13 @@ public:
 std::vector<std::pair<std::string, int>>
 parse_ws_command(const std::string &text);
 
+// True when a request's Origin/Referer belongs to the Lovense Cam extension,
+// or when neither header is present (non-browser clients: OBS, curl, tests).
+// Anything else is a cross-site request from an arbitrary web page, which
+// must not be able to drive a toy just because it can reach 127.0.0.1.
+bool request_origin_allowed(const std::string &origin,
+			    const std::string &referer);
+
 // One HTTP request -> response status + JSON body. toy may be null (toy
 // layer down): GetToys reports no toys, vibration is a no-op ack. warn is
 // called for protocol anomalies worth an OBS log line.

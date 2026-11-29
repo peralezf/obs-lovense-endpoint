@@ -76,7 +76,7 @@ bool parse_battery(const std::string &msg, int &out)
 {
 	// Battery replies observed: "87", "s87" (and "battery:NN" defensively).
 	std::string body = msg;
-	for (const std::string &prefix : {"battery:", "s"}) {
+	for (const std::string prefix : {"battery:", "s"}) {
 		if (body.size() > prefix.size() && body.compare(0, prefix.size(),
 								prefix) == 0) {
 			body = body.substr(prefix.size());
@@ -595,6 +595,14 @@ void ToyManager::scan_loop()
 	blog(LOG_INFO, "[Lovense toys] scan loop running");
 	while (running_) {
 		try {
+			// Parked toys are joined here, before a scan can see
+			// their address as unmanaged again. Re-opening the
+			// link while the old worker still holds it yields a
+			// duplicate BlueZ connection; and the adapter-off /
+			// no-adapter paths below would otherwise park a toy
+			// (and its worker thread) for as long as Bluetooth
+			// stays down.
+			reap_dead();
 			if (!SimpleBLE::Adapter::bluetooth_enabled()) {
 				blog(LOG_WARNING,
 				     "[Lovense toys] bluetooth is disabled");
@@ -648,6 +656,10 @@ void ToyManager::scan_loop()
 				}
 				candidates.push_back(peripheral);
 			}
+			// A disconnect during the scan parks the toy while its
+			// address stops being managed again — reap it before
+			// spawning, or the same toy gets two links.
+			reap_dead();
 			for (auto &peripheral : candidates)
 				spawn_toy(peripheral);
 			reap_dead(); // join/shutdown off the dispatch thread
@@ -752,13 +764,16 @@ void ToyManager::reclaim_stale_links()
 	// reports Connected: yes and the toy stays silent). Drop it and
 	// rescan — verified recovery. Never touch managed (healthy) toys.
 	// Cold start: known_addrs_ is empty, so ask BlueZ what IT holds.
+	// Cold start: known_addrs_ is empty, so ask BlueZ what IT holds. The
+	// popen takes tens of milliseconds and must not run under the lock —
+	// that would stall /GetToys, /Vibrate and the dock behind it.
 	std::vector<std::string> known;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		known = known_addrs_;
-		if (known.empty())
-			known = bluez_connected_lovense_addrs();
 	}
+	if (known.empty())
+		known = bluez_connected_lovense_addrs();
 	std::vector<std::string> targets;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);

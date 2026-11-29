@@ -194,6 +194,51 @@ void test_toy_text()
 	std::cout << "toy_text helpers OK\n";
 }
 
+void test_origin_gate()
+{
+	// Non-browser clients send neither header and must keep working.
+	assert(request_origin_allowed("", ""));
+	assert(request_origin_allowed("chrome-extension://abcdef", ""));
+	assert(request_origin_allowed("https://extension.lovense.com", ""));
+	assert(request_origin_allowed(
+		"https://extension.lovense.com",
+		"https://extension.lovense.com/popup/index.html"));
+	// A page the user visits must not be able to drive a toy.
+	assert(!request_origin_allowed("https://evil.example", ""));
+	assert(!request_origin_allowed("", "https://evil.example/x"));
+	assert(!request_origin_allowed("null", ""));
+	assert(!request_origin_allowed("https://extension.lovense.com.evil",
+				       ""));
+	std::cout << "origin gate OK\n";
+}
+
+void test_vibrate_level_parsing()
+{
+	FakeToys toys = two_toys();
+	std::string body;
+	const std::string id = "debb5f0b03d3";
+
+	handle_request("GET", "/Vibrate?v=7&t=" + id, &toys, nullptr, body);
+	assert(toys.levels_[id] == 7);
+	// Numeric but out of range clamps to the maximum.
+	handle_request("GET", "/Vibrate?v=99999999&t=" + id, &toys, nullptr,
+		       body);
+	assert(toys.levels_[id] == 20);
+	// Absurdly long input is rejected wholesale rather than parsed.
+	handle_request("GET", "/Vibrate?v=" + std::string(400, '9') + "&t=" + id,
+		       &toys, nullptr, body);
+	assert(toys.levels_[id] == 0);
+	// Garbage fails safe to stop, so a malformed request cannot leave a
+	// toy running.
+	handle_request("GET", "/Vibrate?v=12abc&t=" + id, &toys, nullptr, body);
+	assert(toys.levels_[id] == 0);
+	handle_request("GET", "/Vibrate?v=-5&t=" + id, &toys, nullptr, body);
+	assert(toys.levels_[id] == 0);
+	handle_request("GET", "/Vibrate?v=nan&t=" + id, &toys, nullptr, body);
+	assert(toys.levels_[id] == 0);
+	std::cout << "Vibrate level parsing OK\n";
+}
+
 } // namespace
 
 int main()
@@ -206,6 +251,8 @@ int main()
 	test_stop_hits_every_toy();
 	test_usblist_and_404();
 	test_null_toy_is_safe();
+	test_origin_gate();
+	test_vibrate_level_parsing();
 	test_toy_text();
 	std::cout << "all connect-protocol tests passed\n";
 	return 0;
