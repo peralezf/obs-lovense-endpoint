@@ -131,6 +131,12 @@ private:
 	// by mutex_.
 	std::map<std::string, std::chrono::steady_clock::time_point>
 		reclaim_attempts_;
+	// BlueZ's connected-device list for stale-link reclaim: merged into
+	// the candidate set so a stale link is found even after another toy
+	// already connected. The popen forks — cached, refreshed at most
+	// every kBlueZListRefresh. Guarded by mutex_.
+	std::vector<std::string> bluez_connected_;
+	std::chrono::steady_clock::time_point bluez_connected_ts_{};
 	bool connected_any_ = false;
 
 	std::atomic<bool> running_{false};

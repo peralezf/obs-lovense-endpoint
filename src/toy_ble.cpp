@@ -24,6 +24,13 @@ constexpr auto kKeepaliveInterval = 20s;
 constexpr auto kWritePacing = 50ms;
 constexpr auto kErrorBackoff = 1s;
 constexpr auto kIdleScanInterval = 10s;
+// Persistent scan-loop failure (bluetoothd absent): re-warn at most this
+// often instead of every retry.
+constexpr auto kScanErrorLogInterval = 60s;
+// popen throttle for `bluetoothctl devices Connected` (stale-link
+// reclaim): refresh the cached list at most this often, keep the last
+// result between refreshes.
+constexpr auto kBlueZListRefresh = 5min;
 constexpr const char *kNamePrefix = "LVS-"; // random-static MACs: match by name
 constexpr int kMaxLevel = 20;
 // A hung link never delivers the disconnect signal; after this many
@@ -632,6 +639,11 @@ bool ToyManager::is_lovense_name(const std::string &name)
 void ToyManager::scan_loop()
 {
 	blog(LOG_INFO, "[Lovense toys] scan loop running");
+	// BT-down logging is transition-gated: an adapter that stays off
+	// would otherwise WARN every pass (3-5 s) forever. Scanner-thread
+	// locals — scan_loop is single-threaded.
+	bool bt_down_logged = false;
+	std::chrono::steady_clock::time_point last_scan_error_log{};
 	while (running_) {
 		try {
 			// Parked toys are joined here, before a scan can see
@@ -643,8 +655,11 @@ void ToyManager::scan_loop()
 			// stays down.
 			reap_dead();
 			if (!SimpleBLE::Adapter::bluetooth_enabled()) {
-				blog(LOG_WARNING,
-				     "[Lovense toys] bluetooth is disabled");
+				if (!bt_down_logged) {
+					blog(LOG_WARNING,
+					     "[Lovense toys] bluetooth is disabled");
+					bt_down_logged = true;
+				}
 				std::unique_lock<std::mutex> lock(scan_mutex_);
 				scan_cv_.wait_for(lock, 5s, [this] {
 					return !running_.load();
@@ -653,13 +668,22 @@ void ToyManager::scan_loop()
 			}
 			auto adapters = SimpleBLE::Adapter::get_adapters();
 			if (adapters.empty()) {
-				blog(LOG_WARNING,
-				     "[Lovense toys] no bluetooth adapter found");
+				if (!bt_down_logged) {
+					blog(LOG_WARNING,
+					     "[Lovense toys] no bluetooth adapter found");
+					bt_down_logged = true;
+				}
 				std::unique_lock<std::mutex> lock(scan_mutex_);
 				scan_cv_.wait_for(lock, 5s, [this] {
 					return !running_.load();
 				});
 				continue;
+			}
+			if (bt_down_logged) {
+				// Recovered from a BT-down episode.
+				blog(LOG_INFO,
+				     "[Lovense toys] bluetooth adapter available");
+				bt_down_logged = false;
 			}
 			auto &adapter = adapters[0];
 			adapter.scan_for(
@@ -721,8 +745,15 @@ void ToyManager::scan_loop()
 						: kRetryDelay),
 				[this] { return !running_.load(); });
 		} catch (const std::exception &e) {
-			blog(LOG_WARNING, "[Lovense toys] scan error: %s",
-			     e.what());
+			// A persistent failure (bluetoothd absent) lands here
+			// every kRetryDelay; warn at most once a minute.
+			auto now = std::chrono::steady_clock::now();
+			if (now - last_scan_error_log >
+			    kScanErrorLogInterval) {
+				last_scan_error_log = now;
+				blog(LOG_WARNING,
+				     "[Lovense toys] scan error: %s", e.what());
+			}
 			std::unique_lock<std::mutex> lock(scan_mutex_);
 			scan_cv_.wait_for(lock, kRetryDelay, [this] {
 				return !running_.load();
@@ -802,16 +833,30 @@ void ToyManager::reclaim_stale_links()
 	// holding a stale BlueZ link from a previous session (bluetoothctl
 	// reports Connected: yes and the toy stays silent). Drop it and
 	// rescan — verified recovery. Never touch managed (healthy) toys.
-	// Cold start: known_addrs_ is empty, so ask BlueZ what IT holds. The
-	// popen takes tens of milliseconds and must not run under the lock —
-	// that would stall /GetToys, /Vibrate and the dock behind it.
+	// Candidates are the addresses seen this session MERGED with BlueZ's
+	// connected-device list, so a stale link is found even after another
+	// toy already connected (multi-toy cold start). The popen forks, so
+	// it must not run under the lock — that would stall /GetToys,
+	// /Vibrate and the dock behind it — and it is throttled to
+	// kBlueZListRefresh; the last list is kept between refreshes.
 	std::vector<std::string> known;
+	std::vector<std::string> bluez;
+	bool refresh_bluez = false;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		known = known_addrs_;
+		bluez = bluez_connected_;
+		const auto now = std::chrono::steady_clock::now();
+		refresh_bluez = now - bluez_connected_ts_ > kBlueZListRefresh;
 	}
-	if (known.empty())
-		known = bluez_connected_lovense_addrs();
+	if (refresh_bluez) {
+		bluez = bluez_connected_lovense_addrs();
+		std::lock_guard<std::mutex> lock(mutex_);
+		bluez_connected_ = bluez;
+		bluez_connected_ts_ = std::chrono::steady_clock::now();
+	}
+	// Duplicates are harmless: the per-address throttle below dedupes.
+	known.insert(known.end(), bluez.begin(), bluez.end());
 	std::vector<std::string> targets;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -845,9 +890,9 @@ void ToyManager::reclaim_stale_links()
 				continue;
 			reclaim_attempts_[norm] = now;
 			// bluetoothctl wants the colon format. known_addrs_
-			// stores the normalized form; the cold-start list
-			// from BlueZ is already colon-form (normalizing it
-			// keeps the lookup key consistent either way).
+			// stores the normalized form; the BlueZ list is
+			// already colon-form (normalizing it keeps the
+			// lookup key consistent either way).
 			if (norm.size() == 12)
 				norm = colonize(norm);
 			targets.push_back(norm);
