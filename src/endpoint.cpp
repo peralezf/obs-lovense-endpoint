@@ -89,9 +89,36 @@ std::unique_ptr<toy::ToyManager> g_toys;
 std::unique_ptr<connectpc::ConnectServer> g_connectpc;
 bool g_dock_added = false;
 std::atomic<bool> g_unloading{false};
+// FINISHED_LOADING fired at least once in this process. On an in-process
+// module reload it is already true, and it never re-fires — so the load
+// path must create the dock itself instead of waiting for the event.
+std::atomic<bool> g_frontend_ready{false};
 
 // Docks must be created on the UI thread once the frontend is up; the
-// frontend owns (and destroys) the widget itself.
+// frontend owns (and destroys) the widget itself. Safe to call from the
+// FINISHED_LOADING event or directly from obs_module_load on a reload.
+void try_add_dock()
+{
+	if (g_dock_added || !g_toys || !g_connectpc)
+		return;
+	// alive() token: the dock survives teardown deletion (the frontend
+	// may defer it) and a reload swaps g_toys for a fresh instance —
+	// comparing the captured pointer against the live one makes a stale
+	// widget permanently inert, whatever order events arrive in.
+	auto *my_toys = g_toys.get();
+	auto *dock = new LovenseDock(
+		my_toys,
+		[my_toys] {
+			return !g_unloading.load() && g_toys.get() == my_toys;
+		},
+		[] { return g_relay_bound.load(); },
+		[] { return g_connectpc != nullptr; });
+	if (obs_frontend_add_dock_by_id("lovense-toys", "Lovense Toys", dock))
+		g_dock_added = true;
+	else
+		delete dock;
+}
+
 void frontend_event(enum obs_frontend_event event, void *)
 {
 	if (event == OBS_FRONTEND_EVENT_EXIT) {
@@ -103,18 +130,10 @@ void frontend_event(enum obs_frontend_event event, void *)
 		}
 		return;
 	}
-	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING || g_dock_added)
+	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING)
 		return;
-	if (!g_toys || !g_connectpc)
-		return;
-	auto *dock = new LovenseDock(
-		g_toys.get(), [] { return !g_unloading.load(); },
-		[] { return g_relay_bound.load(); },
-		[] { return g_connectpc != nullptr; });
-	if (obs_frontend_add_dock_by_id("lovense-toys", "Lovense Toys", dock))
-		g_dock_added = true;
-	else
-		delete dock;
+	g_frontend_ready = true;
+	try_add_dock();
 }
 } // namespace
 
@@ -152,6 +171,11 @@ bool obs_module_load(void)
 			g_toys->start();
 		}
 		obs_frontend_add_event_callback(frontend_event, nullptr);
+		// In-process reload: the frontend is already up and
+		// FINISHED_LOADING will never fire again — add the dock now.
+		// On a normal first start this is a no-op (not ready yet).
+		if (g_frontend_ready)
+			try_add_dock();
 		return true;
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[Lovense endpoint] module startup failed: %s",
@@ -167,8 +191,10 @@ void obs_module_unload(void)
 	// below. refresh() checks this flag first.
 	g_unloading = true;
 	obs_frontend_remove_event_callback(frontend_event, nullptr);
-	if (g_dock_added)
+	if (g_dock_added) {
 		obs_frontend_remove_dock("lovense-toys");
+		g_dock_added = false;
+	}
 	if (g_connectpc) {
 		g_connectpc->stop();
 		g_connectpc.reset();
