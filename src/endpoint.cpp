@@ -16,6 +16,11 @@ OBS_MODULE_AUTHOR("Farida")
 namespace {
 using namespace lovense;
 
+// True only if the 11000 relay actually bound: Proxy::Start() never
+// throws — bind failure comes back through on_start(err) — so the dock
+// can't read relay health off g_endpoint alone.
+std::atomic<bool> g_relay_bound{false};
+
 class LocalProxy final : public smart::Proxy<smart::WsServer> {
 public:
 	using Transport = smart::WsServer;
@@ -31,6 +36,7 @@ public:
 protected:
 	void on_start(const std::string &error) override
 	{
+		g_relay_bound = error.empty();
 		if (!error.empty()) {
 			blog(LOG_ERROR, "[Lovense endpoint] start failed: %s",
 			     error.c_str());
@@ -103,7 +109,7 @@ void frontend_event(enum obs_frontend_event event, void *)
 		return;
 	auto *dock = new LovenseDock(
 		g_toys.get(), [] { return !g_unloading.load(); },
-		[] { return g_endpoint != nullptr; },
+		[] { return g_relay_bound.load(); },
 		[] { return g_connectpc != nullptr; });
 	if (obs_frontend_add_dock_by_id("lovense-toys", "Lovense Toys", dock))
 		g_dock_added = true;
