@@ -121,6 +121,10 @@ void frontend_event(enum obs_frontend_event event, void *)
 bool obs_module_load(void)
 {
 	try {
+		// An in-process reload (scripting hot-reload) runs load after
+		// the previous unload set this; without the reset the reloaded
+		// dock's alive() guard would stay dead forever.
+		g_unloading = false;
 		auto endpoint = std::make_unique<EndpointServer>();
 		smart::Server::Config config;
 		config.app_name = "OBS-local-lovense-endpoint";
