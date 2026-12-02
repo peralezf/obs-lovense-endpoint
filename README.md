@@ -98,7 +98,7 @@ The plugin and installer were tested with OBS Studio 33.0.0 on Arch Linux. Other
 
 The repository contains no account tokens, OBS WebSocket passwords, API credentials, or user configuration. The fixed SmartCam AES key and IV in `src/lovense_websocket_common.hpp` are protocol-compatibility constants required to decode SmartCam frames; they are not personal account credentials. The endpoint itself makes no cloud requests and logs connection status without logging message payloads.
 
-Both endpoints bind loopback only. Since v1.2.3, `20010` also refuses requests that carry an `Origin` or `Referer` belonging to anything but the Cam extension (`https://extension.lovense.com`, `chrome-extension://*`) — CORS alone would not stop a visited web page from firing `GET /Vibrate` at `127.0.0.1`. Non-browser clients (OBS, `curl`, scripts) send no such header and are unaffected. Both local websocket endpoints cap a single frame at 64 KiB.
+Both endpoints bind loopback only. Since v1.2.3, `20010` also refuses requests that carry an `Origin` or `Referer` belonging to anything but the Cam extension (`https://extension.lovense.com`, `chrome-extension://*`) — CORS alone would not stop a visited web page from firing `GET /Vibrate` at `127.0.0.1`. Non-browser clients (OBS, `curl`, scripts) send no such header and are unaffected. The `20010` websocket caps a single frame at 64 KiB; the `11000` relay caps at 1 MiB because the Cam extension's `componentsMap` state sync is ~70 KB (v1.2.9).
 
 ## Uninstall
 
