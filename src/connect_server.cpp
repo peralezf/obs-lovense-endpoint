@@ -39,11 +39,58 @@ void ConnectServer::set_toy(ToyControl *toy)
 	impl_->toy = toy;
 }
 
+void ConnectServer::set_port(int port)
+{
+	if (!running_)
+		port_ = port;
+}
+
+int ConnectServer::bound_port() const
+{
+	return bound_port_;
+}
+
 bool ConnectServer::start()
 {
 	if (running_.exchange(true))
 		return true;
 	ToyControl *toy = impl_->toy;
+
+	// Upgrade requests never reach the HTTP handler, so the websocket
+	// handshake needs its own gate: CORS does not cover this socket and
+	// it drives toys directly. validate_handler runs before the upgrade
+	// is accepted; returning false with a 403 aborts it.
+	impl_->endpoint.set_validate_handler(
+		[this](websocketpp::connection_hdl hdl) {
+			try {
+				auto con =
+					impl_->endpoint.get_con_from_hdl(hdl);
+				const std::string origin =
+					con->get_request().get_header(
+						"Origin");
+				const std::string referer =
+					con->get_request().get_header(
+						"Referer");
+				if (request_origin_allowed(origin, referer))
+					return true;
+				con->set_status(
+					websocketpp::http::status_code::value(
+						403));
+				con->set_body(
+					"{\"code\":403,\"message\":\"forbidden origin\"}");
+				blog(LOG_DEBUG,
+				     "[Lovense toys] rejected cross-origin websocket from %s",
+				     origin.c_str());
+			} catch (const std::exception &e) {
+				blog(LOG_WARNING,
+				     "[Lovense toys] validate handler error: %s",
+				     e.what());
+			} catch (...) {
+				blog(LOG_WARNING,
+				     "[Lovense toys] validate handler unknown error");
+			}
+			return false;
+		});
 
 	impl_->endpoint.set_http_handler(
 		[this, toy](websocketpp::connection_hdl hdl) {
@@ -58,32 +105,6 @@ bool ConnectServer::start()
 						"Referer");
 				const bool origin_ok = request_origin_allowed(
 					origin, referer);
-				std::string upgrade = con->get_request().get_header(
-					"Upgrade");
-				for (char &c : upgrade)
-					c = static_cast<char>(
-						std::tolower(
-							static_cast<unsigned char>(
-								c)));
-				if (upgrade.find("websocket") !=
-				    std::string::npos) {
-					// The control-link socket drives toys
-					// directly, so the handshake needs the
-					// same gate as HTTP: CORS does not cover
-					// websockets at all. Answering 403 here
-					// aborts the upgrade.
-					if (!origin_ok) {
-						con->set_status(
-							websocketpp::http::status_code::
-								value(403));
-						con->set_body(
-							"{\"code\":403,\"message\":\"forbidden origin\"}");
-						blog(LOG_DEBUG,
-						     "[Lovense toys] rejected cross-origin websocket from %s",
-						     origin.c_str());
-					}
-					return; // otherwise let the WS handshake proceed
-				}
 				std::string body;
 				int status;
 				if (!origin_ok) {
@@ -176,6 +197,8 @@ bool ConnectServer::start()
 			}
 		});
 
+	// stop() stops the io_context; make the endpoint reusable after stop().
+	impl_->endpoint.reset();
 	try {
 		impl_->endpoint.listen(
 			websocketpp::lib::asio::ip::tcp::endpoint(
@@ -190,6 +213,15 @@ bool ConnectServer::start()
 		return false;
 	}
 
+	// Record the real port (tests listen on port 0).
+	try {
+		websocketpp::lib::asio::error_code ec;
+		const auto local = impl_->endpoint.get_local_endpoint(ec);
+		bound_port_ = ec ? port_ : local.port();
+	} catch (...) {
+		bound_port_ = port_;
+	}
+
 	worker_ = std::thread([this] {
 		try {
 			impl_->endpoint.start_accept();
@@ -199,7 +231,7 @@ bool ConnectServer::start()
 	});
 	blog(LOG_INFO,
 	     "[Lovense toys] Connect-PC endpoint listening on 127.0.0.1:%d",
-	     port_);
+	     bound_port_);
 	return true;
 }
 

@@ -46,6 +46,13 @@ for command_name in cmake c++ make git; do
 	fi
 done
 
+# Additional tools needed for post-install verification.
+for command_name in ldd nm python3; do
+	if ! command -v "$command_name" >/dev/null 2>&1; then
+		printf 'Warning: optional verification tool not found: %s (checks will be skipped)\n' "$command_name" >&2
+	fi
+done
+
 plugin_dir="${OBS_PLUGIN_DIR:-${HOME:?HOME must be set}/.config/obs-studio/plugins/${plugin_id}}"
 jobs="${BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2')}"
 if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
@@ -64,8 +71,78 @@ cmake --build "$build_dir" --target obs-lovense-endpoint --parallel "$jobs"
 printf 'Installing to %s...\n' "$plugin_dir"
 cmake --install "$build_dir" --prefix "$plugin_dir"
 
-if [[ ! -s "$plugin_dir/bin/64bit/obs-lovense-endpoint.so" || ! -s "$plugin_dir/obs.json" ]]; then
-	printf 'Error: installation did not produce the expected OBS plugin files.\n' >&2
+# Post-install verification.
+plugin_so="$plugin_dir/bin/64bit/obs-lovense-endpoint.so"
+plugin_json="$plugin_dir/obs.json"
+plugin_locale="$plugin_dir/data/locale/en-US.ini"
+
+failed=0
+
+# 1. Required files exist and are non-empty.
+for f in "$plugin_so" "$plugin_json" "$plugin_locale"; do
+	if [[ ! -s "$f" ]]; then
+		printf 'Error: missing or empty file: %s\n' "$f" >&2
+		failed=1
+	fi
+done
+
+# 2. obs.json is valid JSON and its version matches the CMake project version.
+# CMakeLists.txt is authoritative so there is no second hardcoded copy.
+if [[ -s "$plugin_json" ]] && command -v python3 >/dev/null 2>&1; then
+	if ! python3 -m json.tool "$plugin_json" >/dev/null 2>&1; then
+		printf 'Error: obs.json is not valid JSON\n' >&2
+		failed=1
+	else
+		expected_version=$(sed -n \
+			's/^project([^)]*VERSION \([0-9][0-9.]*\).*/\1/p' \
+			"$source_dir/CMakeLists.txt" | head -n 1)
+		if [[ -z "$expected_version" ]]; then
+			printf 'Error: could not read project version from CMakeLists.txt\n' >&2
+			failed=1
+		else
+			version=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("version",""))' < "$plugin_json" 2>/dev/null || echo "")
+			if [[ "$version" != "$expected_version" ]]; then
+				printf 'Error: obs.json version mismatch: got "%s", expected "%s"\n' \
+					"$version" "$expected_version" >&2
+				failed=1
+			fi
+		fi
+	fi
+fi
+
+# 3. Shared library has no missing dynamic dependencies (ldd).
+if [[ -s "$plugin_so" ]] && command -v ldd >/dev/null 2>&1; then
+	if ! ldd "$plugin_so" 2>&1 | grep -q 'not found'; then
+		: # OK
+	else
+		printf 'Error: plugin has missing dynamic dependencies:\n' >&2
+		ldd "$plugin_so" 2>&1 | grep 'not found' >&2
+		failed=1
+	fi
+fi
+
+# 4. Required OBS module symbols are exported (nm -D).
+if [[ -s "$plugin_so" ]] && command -v nm >/dev/null 2>&1; then
+	# Avoid pipefail SIGPIPE: run nm once to a file inside the build dir
+	# (removed by the EXIT trap), then grep it.
+	nm_out="$build_dir/nm-symbols.txt"
+	if ! nm -D --defined-only "$plugin_so" >"$nm_out" 2>/dev/null; then
+		: >"$nm_out"
+	fi
+	for sym in obs_module_load obs_module_unload; do
+		# Require an exported text symbol ("T obs_module_load"), so a
+		# substring such as obs_module_load_locale or an undefined
+		# reference cannot satisfy the check.
+		if grep -qE "[[:space:]]T[[:space:]]+${sym}\$" "$nm_out"; then
+			: # OK
+		else
+			printf 'Error: required symbol not exported: %s\n' "$sym" >&2
+			failed=1
+		fi
+	done
+fi
+
+if [[ $failed -ne 0 ]]; then
 	exit 1
 fi
 

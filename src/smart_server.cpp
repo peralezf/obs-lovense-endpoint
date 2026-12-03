@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <stdexcept>
 
 #include <nlohmann/json.hpp>
 #include <websocketpp/config/asio_no_tls.hpp>
@@ -205,15 +206,6 @@ struct WsServer::Impl {
 	WsServer::OpenCallback open_cb;
 	std::function<std::string()> pack_105_hook;
 
-	static int sender_side(const nlohmann::json &j, int registered)
-	{
-		if (j.is_object() && j.contains("from") &&
-		    j["from"].is_string())
-			return side_from_string(j["from"].get<std::string>(),
-						registered);
-		return registered;
-	}
-
 	void broadcast_opposite(const std::string &cipher, int from_side)
 	{
 		std::vector<std::shared_ptr<WsServer::Connection>> targets;
@@ -317,9 +309,15 @@ struct WsServer::Impl {
 			return;
 		}
 		if (type == "202") {
-			// Relay the ORIGINAL envelope intact to the other side.
-			broadcast_opposite(cipher,
-					   sender_side(j, conn->client_type));
+			// Relay the ORIGINAL envelope intact to the opposite
+			// side of the sender's REGISTERED side. Routing must
+			// not trust the envelope's from: a spoofed/mismatched
+			// value would echo the frame back to the sender's own
+			// side (cam client receiving its own 202) or let a
+			// smart-side client inject traffic that looks
+			// cam-originated. The ?from= query and the 105 lane
+			// remain the only way to pick a side.
+			broadcast_opposite(cipher, conn->client_type);
 			return;
 		}
 		// Decrypted inbound types the framing layer does not consume
@@ -334,8 +332,11 @@ WsServer::WsServer() : impl_(new Impl)
 	impl_->endpoint.init_asio();
 	impl_->endpoint.set_reuse_addr(true);
 	// SmartCam frames are JSON control messages, but not all small: the
-	// extension's componentsMap state sync measured 71,704 bytes on the
-	// wire (38 overlay components, 2026-12-03). The previous 64 KiB cap
+	// extension's componentsMap state sync measured 71,704 bytes in the
+	// 2026-12-03 capture (38 overlay components; the original note does
+	// not record whether that count was pre- or post-decryption, so the
+	// regression test uses 71,704 bytes of plaintext, a stricter case).
+	// The previous 64 KiB cap
 	// made websocketpp fail the whole connection on that frame, dropping
 	// componentsMap and everything after it — the OBS renderer than had
 	// an empty component list and drew only the logo tab. Keep a cap
@@ -452,7 +453,12 @@ ws::WsocketType WsServer::SocketType() const
 void WsServer::listen(int port)
 {
 	impl_->endpoint.listen(websocketpp::lib::asio::ip::tcp::endpoint(websocketpp::lib::asio::ip::address_v4::loopback(), port));
-	impl_->bound_port = port;
+	websocketpp::lib::asio::error_code ec;
+	auto bound = impl_->endpoint.get_local_endpoint(ec);
+	if (ec)
+		throw std::runtime_error("failed to query bound WS port: " +
+					 ec.message());
+	impl_->bound_port = bound.port();
 }
 
 void WsServer::run()

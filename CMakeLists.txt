@@ -89,9 +89,17 @@ set_target_properties(obs-lovense-endpoint PROPERTIES
 
 add_executable(test_connect tests/test_connect.cpp)
 target_link_libraries(test_connect PRIVATE connect-protocol)
+add_test(NAME connect COMMAND test_connect)
 
 enable_testing()
-add_test(NAME connect COMMAND test_connect)
+
+# Additional test suites live in self-contained snippets under tests/, so that
+# separate workstreams can add tests without editing this file.
+file(GLOB LOVENSE_TEST_SNIPPETS CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cmake")
+foreach(snippet ${LOVENSE_TEST_SNIPPETS})
+  include(${snippet})
+endforeach()
 
 install(TARGETS obs-lovense-endpoint
   LIBRARY DESTINATION bin/64bit

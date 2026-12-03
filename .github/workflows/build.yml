@@ -1,0 +1,76 @@
+# CI build workflow for obs-lovense-endpoint
+#
+# NOTE: This workflow is LOCALLY UNVALIDATED — it has not been run on this machine.
+# The Arch container environment and package names are based on documentation;
+# actual CI runs may need adjustment.
+#
+# SimpleBLE is fetched via FetchContent at CMake configure time (pinned v1.4.0).
+# BLE-related code and tests (toy_ble, ble_probe) are not exercised in CI
+# because they require a live Bluetooth adapter (hci0) and BlueZ D-Bus,
+# which are not available in the container. On the plus side libobs is a hard
+# dependency of the plugin and of the ConnectServer transport test, so those
+# build and run headless.
+
+name: Build and Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build on Arch Linux
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --user root
+
+    steps:
+      - name: Install base dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel cmake git \
+            obs-studio \
+            openssl boost websocketpp nlohmann-json \
+            qt6-base qt6-tools \
+            dbus python
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Configure (Release)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build plugin
+        run: |
+          cmake --build build --target obs-lovense-endpoint --parallel 4
+
+      - name: Build tests
+        run: |
+          cmake --build build --target test_connect test_connect_server --parallel 4
+
+      - name: Run transport and protocol tests
+        run: |
+          ./build/test_connect
+          ./build/test_connect_server
+
+      # BLE tests are intentionally omitted:
+      # - toy_ble requires BlueZ + hci0 adapter (not in container)
+      # - ble_probe.cpp is a manual probe tool, not a unit test
+      # test_connect and test_connect_server cover the protocol and
+      # HTTP/WS transport, which need no Bluetooth adapter.
+
+      - name: Verify plugin artifacts
+        run: |
+          ls -la build/obs-lovense-endpoint.so
+          file build/obs-lovense-endpoint.so
+          ldd build/obs-lovense-endpoint.so
+          nm -D build/obs-lovense-endpoint.so | grep -E 'obs_module_load|obs_module_unload'
+          python3 -m json.tool obs.json
+          test -f data/locale/en-US.ini

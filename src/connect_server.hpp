@@ -24,15 +24,22 @@ public:
 
 	void set_toy(ToyControl *toy);
 
+	// Override the listen port before start() (tests use an ephemeral one).
+	void set_port(int port);
+
 	// Bind + serve in a background thread. Returns false (with a logged
 	// reason) when the port cannot be bound.
 	bool start();
 	void stop();
 
+	// Port actually bound, meaningful after a successful start().
+	int bound_port() const;
+
 private:
 	struct Impl;
 	std::unique_ptr<Impl> impl_;
 	int port_ = 20010;
+	int bound_port_ = 0;
 	std::atomic<bool> running_{false};
 	std::thread worker_;
 };
