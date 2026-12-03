@@ -1,7 +1,6 @@
 #include "toy_ble.hpp"
 #include "toy_text.hpp"
 
-#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -36,6 +35,16 @@ constexpr int kMaxLevel = 20;
 // A hung link never delivers the disconnect signal; after this many
 // consecutive failed worker cycles the link is given up on entirely.
 constexpr int kMaxWriteFailures = 5;
+// A notify stream that never frames (';') must not grow the buffer without
+// bound: one wedged firmware would eat memory for the rest of a 24/7 run.
+constexpr size_t kMaxNotifyBuffer = 4096;
+// An address stops being a stale-link-reclaim target this long after its
+// last sighting. Reclaim attempts run every scan cycle while idle (~10 s),
+// so 10 min leaves ample room for a genuine stale link to be dropped; a
+// reclaimed toy re-advertises within seconds and is re-stamped. Without
+// the TTL a MAC seen once (powered-off toy, neighbor's device) gets a
+// bluetoothctl fork + INFO log every minute forever.
+constexpr auto kKnownAddrTTL = 10min;
 
 // Lovense GATT families: legacy toys use 5230xxxxx (Diamo04), newer
 // generations use 5330xxxxx (Lush129). Same structure, same ASCII protocol.
@@ -250,6 +259,7 @@ bool Toy::connect(SimpleBLE::Peripheral peripheral)
 			state_.battery = -1;
 			state_.level = 0;
 			notify_buffer_.clear();
+			notify_overflowed_ = false;
 		}
 		// Same survival pattern as the disconnect callback: the
 		// dispatch thread may still be inside this lambda when the
@@ -275,6 +285,17 @@ bool Toy::connect(SimpleBLE::Peripheral peripheral)
 	} catch (const std::exception &e) {
 		blog(LOG_WARNING, "[Lovense toys] connect failed for %s: %s",
 		     address_.c_str(), e.what());
+		// A failure after peripheral.connect() succeeded (service
+		// discovery, notify setup, first writes) must not leak the
+		// BlueZ link: the local Peripheral dies here, but the
+		// connection it holds does not. disconnect() fires the
+		// disconnect callback synchronously — on_dead_ is not set
+		// yet and no lock is held here, so the callback only resets
+		// state under mutex_. No-op (throws) when never connected.
+		try {
+			peripheral.disconnect();
+		} catch (...) {
+		}
 		return false;
 	}
 }
@@ -483,6 +504,19 @@ void Toy::on_notify(const std::string &data)
 	// if that ever changed.
 	std::unique_lock<std::mutex> lock(mutex_);
 	notify_buffer_ += data;
+	if (notify_buffer_.size() > kMaxNotifyBuffer) {
+		// Un-framed flood (no ';' ever arrives): drop the buffer
+		// instead of growing it without bound. One WARN per episode;
+		// the flag resets when a framed message arrives again.
+		if (!notify_overflowed_) {
+			notify_overflowed_ = true;
+			blog(LOG_WARNING,
+			     "[Lovense toys] %s notify flood without framing, dropping buffer",
+			     address_.c_str());
+		}
+		notify_buffer_.clear();
+		return;
+	}
 	size_t pos;
 	while ((pos = notify_buffer_.find(';')) != std::string::npos) {
 		std::string msg = notify_buffer_.substr(0, pos);
@@ -492,6 +526,7 @@ void Toy::on_notify(const std::string &data)
 			msg.pop_back();
 		if (msg.empty())
 			continue;
+		notify_overflowed_ = false;
 		lock.unlock();
 		handle_message(msg);
 		lock.lock();
@@ -709,11 +744,10 @@ void ToyManager::scan_loop()
 				{
 					std::lock_guard<std::mutex> lock(
 						mutex_);
-					if (std::find(known_addrs_.begin(),
-						      known_addrs_.end(),
-						      addr) ==
-					    known_addrs_.end())
-						known_addrs_.push_back(addr);
+					// Insert-or-stamp: the sighting time
+					// drives the reclaim-target TTL.
+					known_addrs_[addr] =
+						std::chrono::steady_clock::now();
 					if (toys_.count(addr))
 						continue; // already managed
 				}
@@ -806,8 +840,24 @@ void ToyManager::remove_toy(const std::string &address,
 	// alternative is leaking every disconnected toy).
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		toys_.erase(address);
-		connected_any_ = !toys_.empty();
+		// Identity check, not a plain key erase: while this toy's
+		// disconnect event was in flight, a reconnect may already
+		// have spawned a NEW Toy under the same address (BlueZ scan
+		// results lag the drop). Erasing by key alone would
+		// unregister the successor and orphan it — managed by
+		// nothing, invisible to /GetToys and the dock, holding its
+		// link until the toy is power-cycled.
+		auto it = toys_.find(address);
+		if (it != toys_.end() && it->second == keep_alive)
+			toys_.erase(it);
+		// Recompute from the live states: a toy that is registered
+		// but still mid-connect (spawn_toy inserts before connect()
+		// finishes) must not count as connected — it would stretch
+		// the idle scan interval and over-report the count.
+		connected_any_ = false;
+		for (auto &kv : toys_)
+			if (kv.second->snapshot().connected)
+				connected_any_ = true;
 		if (keep_alive)
 			reap_.push_back(std::move(keep_alive));
 	}
@@ -844,9 +894,22 @@ void ToyManager::reclaim_stale_links()
 	bool refresh_bluez = false;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		known = known_addrs_;
-		bluez = bluez_connected_;
+		// Prune addresses not seen advertising within kKnownAddrTTL:
+		// a vanished MAC must not be re-targeted every minute
+		// forever. Live stale links re-enter the set the moment the
+		// toy re-advertises; cold-start links (silent since the last
+		// session) come from the BlueZ list below instead.
 		const auto now = std::chrono::steady_clock::now();
+		for (auto it = known_addrs_.begin();
+		     it != known_addrs_.end();) {
+			if (now - it->second > kKnownAddrTTL)
+				it = known_addrs_.erase(it);
+			else {
+				known.push_back(it->first);
+				++it;
+			}
+		}
+		bluez = bluez_connected_;
 		refresh_bluez = now - bluez_connected_ts_ > kBlueZListRefresh;
 	}
 	if (refresh_bluez) {

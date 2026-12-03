@@ -65,12 +65,19 @@ private:
 	void on_notify(const std::string &data);
 	void handle_message(const std::string &msg);
 
+	// White-box seam for tests/test_toy.cpp (notify framing has no BLE
+	// dependencies).
+	friend struct ToyTestAccess;
+
 	std::string address_;
 	mutable std::mutex mutex_;
 	State state_;
 	SimpleBLE::Peripheral peripheral_;
 	bool have_peripheral_ = false;
 	std::string notify_buffer_;
+	// One WARN per un-framed flood episode (kMaxNotifyBuffer, toy_ble.cpp);
+	// reset when a properly framed message arrives again.
+	bool notify_overflowed_ = false;
 	size_t family_ = 0; // index into kFamilies (set during connect)
 	std::function<void(const std::string &address)> on_dead_;
 	std::chrono::steady_clock::time_point last_warn_{};
@@ -116,6 +123,9 @@ private:
 			std::shared_ptr<Toy> keep_alive);
 	void reclaim_stale_links();
 
+	// White-box seam for tests/test_toy.cpp (registry bookkeeping).
+	friend struct ToyManagerTestAccess;
+
 	static bool is_lovense_name(const std::string &name);
 	static std::vector<std::string> bluez_connected_lovense_addrs();
 
@@ -125,7 +135,13 @@ private:
 	// Toys awaiting shutdown(); drained by the scanner thread — never on
 	// the SimpleBLE dispatch thread (deadlock, see remove_toy).
 	std::vector<std::shared_ptr<Toy>> reap_;
-	std::vector<std::string> known_addrs_; // for stale-link reclaim
+	// Addresses seen advertising this session, stamped with the last
+	// sighting. Feeds stale-link reclaim; entries idle beyond
+	// kKnownAddrTTL are pruned so a vanished MAC (toy off, neighbor's
+	// device seen once) stops being re-targeted. key: normalized
+	// address == toy id.
+	std::map<std::string, std::chrono::steady_clock::time_point>
+		known_addrs_;
 	// Last stale-link reclaim attempt per address: without it a
 	// powered-off toy is re-targeted (fork + log) every cycle. Guarded
 	// by mutex_.

@@ -135,6 +135,38 @@ void frontend_event(enum obs_frontend_event event, void *)
 	g_frontend_ready = true;
 	try_add_dock();
 }
+
+// Teardown shared by obs_module_unload and the obs_module_load catch block.
+// libobs only calls obs_module_unload when obs_module_load returned TRUE
+// (libobs/obs-module.c free_module: `if (mod->loaded && mod->unload)`), so a
+// startup failure that lands in the catch after the relay bound would
+// otherwise leak its asio worker and the 11000/20010 sockets for the rest of
+// the session. Idempotent: every step is null/guard-checked.
+void shutdown_all()
+{
+	// The dock polls g_toys on a 1 s timer; if the frontend defers
+	// widget deletion, a tick could otherwise land after the teardown
+	// below. refresh() checks this flag first.
+	g_unloading = true;
+	obs_frontend_remove_event_callback(frontend_event, nullptr);
+	if (g_dock_added) {
+		obs_frontend_remove_dock("lovense-toys");
+		g_dock_added = false;
+	}
+	if (g_connectpc) {
+		g_connectpc->stop();
+		g_connectpc.reset();
+	}
+	if (g_toys) {
+		g_toys->stop();
+		g_toys.reset();
+	}
+	if (g_endpoint) {
+		g_endpoint->shutdown();
+		g_endpoint.reset();
+		blog(LOG_INFO, "[Lovense endpoint] stopped");
+	}
+}
 } // namespace
 
 bool obs_module_load(void)
@@ -180,32 +212,22 @@ bool obs_module_load(void)
 	} catch (const std::exception &error) {
 		blog(LOG_ERROR, "[Lovense endpoint] module startup failed: %s",
 		     error.what());
+		// OBS never calls obs_module_unload for a failed load, so
+		// anything started above must be torn down here (see
+		// shutdown_all).
+		shutdown_all();
+		return false;
+	} catch (...) {
+		blog(LOG_ERROR,
+		     "[Lovense endpoint] module startup failed: unknown exception");
+		// An exception escaping into libobs' C caller is undefined
+		// behavior; contain it like the std::exception path.
+		shutdown_all();
 		return false;
 	}
 }
 
 void obs_module_unload(void)
 {
-	// The dock polls g_toys on a 1 s timer; if the frontend defers
-	// widget deletion, a tick could otherwise land after the teardown
-	// below. refresh() checks this flag first.
-	g_unloading = true;
-	obs_frontend_remove_event_callback(frontend_event, nullptr);
-	if (g_dock_added) {
-		obs_frontend_remove_dock("lovense-toys");
-		g_dock_added = false;
-	}
-	if (g_connectpc) {
-		g_connectpc->stop();
-		g_connectpc.reset();
-	}
-	if (g_toys) {
-		g_toys->stop();
-		g_toys.reset();
-	}
-	if (g_endpoint) {
-		g_endpoint->shutdown();
-		g_endpoint.reset();
-		blog(LOG_INFO, "[Lovense endpoint] stopped");
-	}
+	shutdown_all();
 }
