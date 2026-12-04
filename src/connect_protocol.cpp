@@ -1,6 +1,7 @@
 #include "connect_protocol.hpp"
 
 #include <cctype>
+#include <cmath>
 
 #include <nlohmann/json.hpp>
 
@@ -160,10 +161,26 @@ parse_ws_command(const std::string &text)
 	for (auto it = inner["id"].begin(); it != inner["id"].end(); ++it) {
 		if (!it.value().is_object() || !it.value().contains("v"))
 			continue;
+		const json &value = it.value()["v"];
+		// Only numbers are meaningful. Reading the level as int
+		// directly would let a float ("v":1e300) hit a checked
+		// float->int conversion and hand the toy INT_MIN; clamp the
+		// same way the HTTP /Vibrate parser does.
+		if (!value.is_number())
+			continue;
+		int level = 0;
 		try {
-			out.emplace_back(it.key(), it.value()["v"].get<int>());
+			double number = value.get<double>();
+			if (!std::isfinite(number) || number <= 0.0)
+				level = 0;
+			else if (number >= static_cast<double>(kMaxLevel))
+				level = kMaxLevel;
+			else
+				level = static_cast<int>(number);
 		} catch (...) {
+			continue;
 		}
+		out.emplace_back(it.key(), level);
 	}
 	return out;
 }
