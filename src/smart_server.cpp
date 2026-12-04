@@ -84,6 +84,52 @@ std::string pack_105(const std::string &client_id,
 	return j.dump();
 }
 
+// Fuzz hardening (tests/fuzz_relay.py, 2026-12-04). nlohmann::json parses
+// iteratively, but both its DOM destructor and serializer::dump() recurse
+// once per nesting level: a ~3x10^5-deep frame inside the 1 MiB cap
+// overflowed the asio thread's 8 MiB stack and SIGSEGV'd the whole relay.
+// Real SmartCam frames (hello / blast / componentsMap captures) nest under
+// ~12; anything deeper than this gate is dropped before a parse ever runs,
+// which also makes every downstream dump/destruction bounded.
+constexpr int kMaxJsonDepth = 128;
+
+// Cheap bracket scan (string-aware): true when `text` never nests deeper
+// than max_depth. Text this rejects would fail JSON parsing anyway.
+bool json_depth_within(const std::string &text, int max_depth)
+{
+	int depth = 0;
+	bool in_string = false, escaped = false;
+	for (char c : text) {
+		if (in_string) {
+			if (escaped)
+				escaped = false;
+			else if (c == '\\')
+				escaped = true;
+			else if (c == '"')
+				in_string = false;
+			continue;
+		}
+		switch (c) {
+		case '"':
+			in_string = true;
+			break;
+		case '[':
+		case '{':
+			if (++depth > max_depth)
+				return false;
+			break;
+		case ']':
+		case '}':
+			if (depth > 0)
+				--depth;
+			break;
+		default:
+			break;
+		}
+	}
+	return true;
+}
+
 // SendMessageToClient routes to the side opposite the supplied client type:
 // is_encryption=true encrypts plaintext before sending; delivery goes to
 // the OPPOSITE side of clientType (mirrors the 202 relay rule).
@@ -229,7 +275,7 @@ struct WsServer::Impl {
 			     const std::shared_ptr<WsServer::Connection> &conn)
 	{
 		std::string plain = ws::DecryptionAES(cipher);
-		if (plain.empty())
+		if (plain.empty() || !json_depth_within(plain, kMaxJsonDepth))
 			return;
 		nlohmann::json j;
 		try {
@@ -262,6 +308,9 @@ struct WsServer::Impl {
 				try {
 					std::string p = ws::DecryptionAES(
 						inner.get<std::string>());
+					if (!p.empty() && !json_depth_within(
+						  p, kMaxJsonDepth))
+						return;
 					auto ij = p.empty()
 							  ? nlohmann::json()
 							  : nlohmann::json::parse(

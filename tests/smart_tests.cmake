@@ -19,3 +19,17 @@ set_tests_properties(smart_transport PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 60
 )
+
+# Hostile-traffic fuzz harness: needs a live smart_test_host (the script
+# spawns it from the binary path and drives it over loopback WebSocket).
+add_test(
+  NAME fuzz_relay
+  COMMAND
+    "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz_relay.py"
+    "$<TARGET_FILE:smart_test_host>"
+)
+set_tests_properties(fuzz_relay PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 120
+)

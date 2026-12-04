@@ -9,10 +9,12 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <atomic>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "../src/toy_ble.cpp"
 
@@ -51,6 +53,14 @@ struct ToyManagerTestAccess {
 	dead_callback(ToyManager &mgr, std::shared_ptr<Toy> toy)
 	{
 		return mgr.dead_callback(std::move(toy));
+	}
+	// Hold a strong reference to the teardown token so a late callback
+	// still resolves it after the manager is gone. This is the window the
+	// guard exists for: without it the weak_ptr simply expires and the
+	// `alive` check is never reached.
+	static std::shared_ptr<ManagerLifetime> lifetime(ToyManager &mgr)
+	{
+		return mgr.lifetime_;
 	}
 };
 
@@ -217,6 +227,56 @@ static void test_late_dead_callback_is_ignored()
 	late("aabbccddeeff");
 }
 
+static void test_dead_callback_with_live_token_after_manager_dies()
+{
+	// The previous test only reaches the `!guard` early return: the sole
+	// strong owner of the token dies with the manager, so weak_ptr::lock()
+	// fails. That leaves the `alive == false` branch untested. Keep the
+	// token alive past the manager (as an in-flight callback's `guard`
+	// local does) and re-run the callback: the guard resolves, alive is
+	// false, and remove_toy() must not run against the freed manager.
+	auto mgr = std::make_shared<ToyManager>();
+	auto toy = std::make_shared<Toy>("aabbccddeeff");
+	ToyManagerTestAccess::toys(*mgr)[toy->address()] = toy;
+	auto late = ToyManagerTestAccess::dead_callback(*mgr, toy);
+	auto life = ToyManagerTestAccess::lifetime(*mgr);
+	assert(life && life->alive);
+
+	mgr.reset();
+
+	// The token survives (strong ref above) but the manager is gone; the
+	// destructor must have flipped alive under the token mutex.
+	assert(!life->alive);
+	assert(life.use_count() == 1);
+	late("aabbccddeeff"); // must be a no-op, not a UAF on `this`
+}
+
+static void test_dead_callback_races_manager_destruction()
+{
+	// Every callback in flight during teardown must either finish its
+	// remove_toy() before ~ToyManager returns or observe alive == false.
+	// Run it repeatedly so the interleaving is actually exercised; ASan
+	// flags any remove_toy() that lands on the freed manager.
+	for (int i = 0; i < 200; ++i) {
+		auto mgr = std::make_shared<ToyManager>();
+		auto toy = std::make_shared<Toy>("aabbccddeeff");
+		ToyManagerTestAccess::toys(*mgr)[toy->address()] = toy;
+		auto cb = ToyManagerTestAccess::dead_callback(*mgr, toy);
+		auto life = ToyManagerTestAccess::lifetime(*mgr);
+
+		std::atomic<bool> go{false};
+		std::thread t([&] {
+			while (!go.load())
+				std::this_thread::yield();
+			cb("aabbccddeeff");
+		});
+		go = true;
+		mgr.reset();
+		t.join();
+		assert(!life->alive);
+	}
+}
+
 int main()
 {
 	test_parse_battery();
@@ -229,6 +289,8 @@ int main()
 	test_remove_toy_keeps_successor();
 	test_connected_count_matches_list();
 	test_late_dead_callback_is_ignored();
+	test_dead_callback_with_live_token_after_manager_dies();
+	test_dead_callback_races_manager_destruction();
 	std::cout << "test_toy: all checks passed\n";
 	return 0;
 }
