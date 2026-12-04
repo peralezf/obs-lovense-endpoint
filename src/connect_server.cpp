@@ -31,7 +31,11 @@ ConnectServer::ConnectServer() : impl_(new Impl)
 
 ConnectServer::~ConnectServer()
 {
-	stop();
+	try {
+		stop();
+	} catch (...) {
+		// join() can throw; a destructor must not propagate.
+	}
 }
 
 void ConnectServer::set_toy(ToyControl *toy)
@@ -204,6 +208,7 @@ bool ConnectServer::start()
 			websocketpp::lib::asio::ip::tcp::endpoint(
 				websocketpp::lib::asio::ip::address_v4::loopback(),
 				port_));
+		impl_->endpoint.start_accept();
 	} catch (const std::exception &e) {
 		blog(LOG_ERROR,
 		     "[Lovense toys] bind failed on 127.0.0.1:%d: %s"
@@ -224,7 +229,6 @@ bool ConnectServer::start()
 
 	worker_ = std::thread([this] {
 		try {
-			impl_->endpoint.start_accept();
 			impl_->endpoint.run();
 		} catch (...) {
 		}

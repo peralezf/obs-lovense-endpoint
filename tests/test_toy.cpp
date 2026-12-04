@@ -28,6 +28,11 @@ struct ToyTestAccess {
 		toy.on_notify(data);
 	}
 	static std::string buffer(Toy &toy) { return toy.notify_buffer_; }
+	static bool overflowed(Toy &toy) { return toy.notify_overflowed_; }
+	static void set_connected(Toy &toy, bool connected)
+	{
+		toy.state_.connected = connected;
+	}
 };
 
 struct ToyManagerTestAccess {
@@ -41,6 +46,11 @@ struct ToyManagerTestAccess {
 			       std::shared_ptr<Toy> keep_alive)
 	{
 		mgr.remove_toy(address, std::move(keep_alive));
+	}
+	static std::function<void(const std::string &)>
+	dead_callback(ToyManager &mgr, std::shared_ptr<Toy> toy)
+	{
+		return mgr.dead_callback(std::move(toy));
 	}
 };
 
@@ -131,6 +141,37 @@ void test_notify_flood_cap()
 	assert(ToyTestAccess::buffer(toy).empty());
 }
 
+void test_notify_flood_warn_once()
+{
+	Toy toy("debb5f0b03d3");
+	ToyTestAccess::on_notify(toy, std::string(5000, 'x'));
+	assert(ToyTestAccess::overflowed(toy));
+	assert(ToyTestAccess::buffer(toy).empty());
+	// Still the same un-framed episode: the WARN flag must not re-arm
+	// (one WARN per episode, not one per dropped notification).
+	ToyTestAccess::on_notify(toy, std::string(5000, 'y'));
+	assert(ToyTestAccess::overflowed(toy));
+	// The first real frame ends the episode and re-arms the WARN.
+	ToyTestAccess::on_notify(toy, "s42;");
+	assert(!ToyTestAccess::overflowed(toy));
+	assert(toy.snapshot().battery == 42);
+}
+
+void test_connected_count_matches_list()
+{
+	ToyManager mgr;
+	auto connected = std::make_shared<Toy>("aaaaaaaaaaaa");
+	auto midconnect = std::make_shared<Toy>("bbbbbbbbbbbb");
+	ToyTestAccess::set_connected(*connected, true);
+	ToyManagerTestAccess::toys(mgr)["aaaaaaaaaaaa"] = connected;
+	ToyManagerTestAccess::toys(mgr)["bbbbbbbbbbbb"] = midconnect;
+	// Both are registered, but only one has a live link. The count must
+	// agree with /GetToys (list()) and the dock (snapshot_all()).
+	assert(mgr.list().size() == 1);
+	assert(mgr.snapshot_all().size() == 1);
+	assert(mgr.connected_count() == 1);
+}
+
 void test_remove_toy_keeps_successor()
 {
 	ToyManager mgr;
@@ -156,6 +197,26 @@ void test_remove_toy_keeps_successor()
 
 } // namespace
 
+static void test_late_dead_callback_is_ignored()
+{
+	auto mgr = std::make_shared<ToyManager>();
+	auto toy = std::make_shared<Toy>("aabbccddeeff");
+	auto &registry = ToyManagerTestAccess::toys(*mgr);
+	registry[toy->address()] = toy;
+	auto late = ToyManagerTestAccess::dead_callback(*mgr, toy);
+
+	// Alive: the callback unregisters the toy.
+	late("aabbccddeeff");
+	assert(registry.empty());
+
+	// Destroyed manager: the same callback must be a harmless no-op.
+	// Without the ManagerLifetime guard this calls remove_toy() on a
+	// freed ToyManager (use-after-free).
+	registry[toy->address()] = toy;
+	mgr.reset();
+	late("aabbccddeeff");
+}
+
 int main()
 {
 	test_parse_battery();
@@ -164,7 +225,10 @@ int main()
 	test_clamp_level();
 	test_notify_framing();
 	test_notify_flood_cap();
+	test_notify_flood_warn_once();
 	test_remove_toy_keeps_successor();
+	test_connected_count_matches_list();
+	test_late_dead_callback_is_ignored();
 	std::cout << "test_toy: all checks passed\n";
 	return 0;
 }

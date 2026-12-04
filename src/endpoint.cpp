@@ -154,11 +154,17 @@ void shutdown_all()
 		g_dock_added = false;
 	}
 	if (g_connectpc) {
-		g_connectpc->stop();
+		try {
+			g_connectpc->stop();
+		} catch (...) {
+		}
 		g_connectpc.reset();
 	}
 	if (g_toys) {
-		g_toys->stop();
+		try {
+			g_toys->stop();
+		} catch (...) {
+		}
 		g_toys.reset();
 	}
 	if (g_endpoint) {

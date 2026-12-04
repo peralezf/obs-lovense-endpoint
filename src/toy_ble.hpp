@@ -95,6 +95,18 @@ private:
 };
 
 // Registry + scanner. ToyControl implementation (multi-toy).
+//
+// Teardown guard: a SimpleBLE disconnect callback runs on the D-Bus
+// dispatch thread and may already be past its lock when OBS unloads and
+// destroys the manager. Every callback holds a weak reference to this
+// token; the manager's destructor flips `alive` under `mutex` after
+// stop(), so a late callback either completes its remove_toy before the
+// destructor returns or observes alive == false and does nothing.
+struct ManagerLifetime {
+	std::mutex mutex;
+	bool alive = true;
+};
+
 class ToyManager : public connectpc::ToyControl {
 public:
 	ToyManager();
@@ -121,6 +133,10 @@ private:
 	void spawn_toy(SimpleBLE::Peripheral peripheral);
 	void remove_toy(const std::string &address,
 			std::shared_ptr<Toy> keep_alive);
+	// Manager-side disconnect callback for one toy, guarded by
+	// lifetime_ so it can never call into a destroyed manager.
+	std::function<void(const std::string &)>
+	dead_callback(std::shared_ptr<Toy> toy);
 	void reclaim_stale_links();
 
 	// White-box seam for tests/test_toy.cpp (registry bookkeeping).
@@ -130,6 +146,9 @@ private:
 	static std::vector<std::string> bluez_connected_lovense_addrs();
 
 	mutable std::mutex mutex_;
+	// See ManagerLifetime: callbacks keep only a weak reference.
+	std::shared_ptr<ManagerLifetime> lifetime_ =
+		std::make_shared<ManagerLifetime>();
 	// key: normalized address == toy id
 	std::map<std::string, std::shared_ptr<Toy>> toys_;
 	// Toys awaiting shutdown(); drained by the scanner thread — never on

@@ -5,6 +5,7 @@
 #include <fstream>
 #include <stdexcept>
 
+#include <boost/asio/post.hpp>
 #include <nlohmann/json.hpp>
 #include <websocketpp/config/asio_no_tls.hpp>
 #include <websocketpp/config/asio.hpp>
@@ -349,11 +350,11 @@ WsServer::WsServer() : impl_(new Impl)
 	impl_->endpoint.set_open_handler(
 		[this](websocketpp::connection_hdl hdl) {
 			int side = ws::CLIENT_FROM_SMART;
+			Impl::endpoint_type::connection_ptr transport;
 			try {
-				auto con = impl_->endpoint.get_con_from_hdl(
-					hdl);
+				transport = impl_->endpoint.get_con_from_hdl(hdl);
 				side = side_from_resource(
-					con->get_resource());
+					transport->get_resource());
 			} catch (...) {
 			}
 			unsigned n = impl_->next_id++;
@@ -366,13 +367,22 @@ WsServer::WsServer() : impl_(new Impl)
 			conn->id = id;
 			conn->client_type = side;
 			std::weak_ptr<WsServer::Connection> weak = conn;
-			// Capture endpoint by Impl* — safe: stop() joins the
-			// worker before Impl is destroyed.
+			// Post to the single Asio worker: application threads may
+			// broadcast while that worker is closing this connection.
 			Impl *self = impl_.get();
-			conn->send = [self, hdl](const std::string &payload) {
-				self->endpoint.send(
-					hdl, payload,
-					websocketpp::frame::opcode::text);
+			conn->send = [self, transport](const std::string &payload) {
+				if (!transport)
+					return;
+				boost::asio::post(
+					self->endpoint.get_io_context(),
+					[transport, payload] {
+						try {
+							transport->send(
+								payload,
+								websocketpp::frame::opcode::text);
+						} catch (...) {
+						}
+					});
 			};
 			{
 				std::lock_guard<std::mutex> lock(impl_->mutex);

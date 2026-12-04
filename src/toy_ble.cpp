@@ -570,7 +570,21 @@ ToyManager::ToyManager() = default;
 
 ToyManager::~ToyManager()
 {
-	stop();
+	try {
+		stop();
+	} catch (...) {
+		// join() can throw (std::system_error). Escaping a destructor
+		// would terminate OBS during unload; the threads are already
+		// signalled, so log and continue.
+		blog(LOG_WARNING,
+		     "[Lovense toys] manager stop failed during teardown");
+	}
+	// Close the teardown window: a SimpleBLE callback that already
+	// copied its handler may still be headed for remove_toy(). It must
+	// hold this mutex, so flipping alive here either waits for that
+	// call to finish or makes it a no-op.
+	std::lock_guard<std::mutex> lock(lifetime_->mutex);
+	lifetime_->alive = false;
 }
 
 void ToyManager::start()
@@ -633,8 +647,16 @@ std::vector<State> ToyManager::snapshot_all() const
 
 size_t ToyManager::connected_count() const
 {
+	// Count live connections, not registry entries: toys_ also holds a
+	// toy while spawn_toy() is still inside connect(), and reporting
+	// that as connected contradicts list()/snapshot_all() (the /GetToys
+	// and dock views).
 	std::lock_guard<std::mutex> lock(mutex_);
-	return connected_any_ ? toys_.size() : 0;
+	size_t count = 0;
+	for (auto &kv : toys_)
+		if (kv.second->snapshot().connected)
+			++count;
+	return count;
 }
 
 bool ToyManager::set_level_for(const std::string &toy_id, int level)
@@ -796,6 +818,26 @@ void ToyManager::scan_loop()
 	}
 }
 
+std::function<void(const std::string &)>
+ToyManager::dead_callback(std::shared_ptr<Toy> toy)
+{
+	// `this` is only dereferenced while holding lifetime_->mutex with
+	// alive == true, which the destructor cannot invalidate until the
+	// callback returns.
+	std::weak_ptr<ManagerLifetime> life = lifetime_;
+	std::weak_ptr<Toy> weak_toy = toy;
+	return [this, life, weak_toy](const std::string &address) {
+		auto guard = life.lock();
+		auto self = weak_toy.lock();
+		if (!guard || !self)
+			return;
+		std::lock_guard<std::mutex> lock(guard->mutex);
+		if (!guard->alive)
+			return;
+		remove_toy(address, self);
+	};
+}
+
 void ToyManager::spawn_toy(SimpleBLE::Peripheral peripheral)
 {
 	auto toy = std::make_shared<Toy>(normalize_id(peripheral.address()));
@@ -814,12 +856,8 @@ void ToyManager::spawn_toy(SimpleBLE::Peripheral peripheral)
 	// SimpleBLE fires the disconnect callback synchronously from
 	// disconnect(), so the connect-retry cycles (which call
 	// disconnect() themselves) would otherwise unregister the toy
-	// mid-connect and orphan it if a later cycle succeeded. The
-	// callback captures the shared_ptr to keep the Toy alive through
-	// its own callback.
-	toy->set_on_dead([this, toy](const std::string &address) {
-		remove_toy(address, toy);
-	});
+	// mid-connect and orphan it if a later cycle succeeded.
+	toy->set_on_dead(dead_callback(toy));
 	if (!toy->snapshot().connected) {
 		// Raced: the toy dropped between connect() and callback
 		// registration — no callback will fire, so clean up here.
