@@ -14,7 +14,33 @@ This document covers common issues, their likely causes, and fixes. All entries 
 | Extension can't drive toy (vibration does nothing) | [Origin Gate](#origin-gate--extension-blocked) |
 | Dock vanishes after OBS scripting reload | [Reload Dock Loss](#reload--dock-loss) |
 | Module loads but no log lines | [Silent Load Failure](#silent-load-failure) |
+| `Module ... not loaded`, `libssl.so.N: cannot open shared object file` | [OpenSSL Mismatch](#openssl-mismatch--module-not-loaded) |
 | SSH/tunnel to 11000/20010 doesn't work | [Loopback Binding](#loopback-binding--tunnels) |
+
+---
+
+## OpenSSL Mismatch / Module Not Loaded
+
+**Symptom**: OBS log shows
+
+```
+os_dlopen(.../obs-lovense-endpoint.so): libssl.so.4: cannot open shared object file: No such file or directory
+Module '...obs-lovense-endpoint.so' not loaded
+```
+
+and 11000/20010 never listen. OBS keeps running, so this is easy to miss.
+
+**Cause**: the module links OpenSSL (`libssl`/`libcrypto` for the AES-framed relay). A module built on a machine with OpenSSL 4 and copied to one with OpenSSL 3 records a `libssl.so.4` dependency that the target cannot satisfy. Observed 2026-12-05: lap had `openssl 4.1.0`, archbox `3.6.5`; the lap-built module failed on archbox.
+
+**Fix**: build on the target machine (`./install.sh` does this), or link against the target's major version. To build elsewhere, extract the target's `openssl-3` package and pass `-DOPENSSL_ROOT_DIR=<prefix>/usr -DOPENSSL_INCLUDE_DIR=<prefix>/usr/include -DCMAKE_SKIP_RPATH=ON`. Check the artifact with:
+
+```bash
+objdump -p obs-lovense-endpoint.so | grep NEEDED | grep -E 'libssl|libcrypto'
+ldd obs-lovense-endpoint.so | grep -E 'ssl|crypto'
+```
+
+**Recovery**: the installer keeps `obs-lovense-endpoint.so.bak`; copying it back over the module and restarting OBS restores the previous version.
+
 
 ---
 
