@@ -41,7 +41,10 @@ except ImportError as exc:
 AES_KEY = b"3d4ab4b0bb42dd54"
 AES_IV = b"262ef81aafa7a095"
 CAP = 1024 * 1024  # server set_max_message_size (src/smart_server.cpp)
-RUN_CAP_SECONDS = 60.0
+# The cap exists to turn a real wedge into a failure instead of a hung ctest,
+# not to police performance: a loaded desktop doubles the nominal ~27 s, so
+# leave plenty of headroom and let CTest's TIMEOUT be the outer bound.
+RUN_CAP_SECONDS = float(os.environ.get("FUZZ_RUN_CAP", "150"))
 DEADLINE = time.monotonic() + RUN_CAP_SECONDS
 random.seed(0xF00D)
 
@@ -141,7 +144,11 @@ def expect_closed(client, timeout=3):
 
 def check_deadline(phase):
     if time.monotonic() > DEADLINE:
-        raise FuzzFailure(phase, "fuzz deadline", "60 s runtime cap exceeded")
+        raise FuzzFailure(
+            phase,
+            "fuzz deadline",
+            f"{RUN_CAP_SECONDS:.0f} s runtime cap exceeded",
+        )
 
 
 def host_rss_kb(host):
@@ -763,14 +770,15 @@ def phase4_concurrency(host, port):
     for t in workers:
         t.start()
     for t in workers:
-        t.join(timeout=max(1.0, DEADLINE - time.monotonic()))
+        # A fixed grace, not the global budget: by phase 4 the budget may be
+        # nearly spent, and a worker finishing its 50 frames is not a hang.
+        t.join(timeout=20)
         if t.is_alive():
             workers_done.set()
             raise FuzzFailure(
                 phase,
                 "hang",
-                "a concurrency worker is stuck (>deadline while joining); "
-                "relay likely wedged or dropped a live client",
+                "a concurrency worker did not finish 50 frames within 20 s",
             )
     workers_done.set()
     churn.join(timeout=5)

@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.10] - 2026-12-05
+
+### Fixed
+- Relay crash: a JSON frame nested deeper than ~10^5 levels, still inside the 1 MiB cap, overflowed the asio thread stack (nlohmann parses iteratively but destroys and dumps recursively). Decrypted frames are now depth-gated at 128 before any parse; real frames nest under ~12.
+- Control websocket accepted `v` as any JSON value: floats were truncated and huge floats produced `INT_MIN`, so a malformed command could reach the toy out of range. `v` must now be a number and is clamped to 0–20, matching the HTTP `/Vibrate` parser.
+- 202 relay envelopes were routed by their `from` field, so a cam client labelling a frame `from:"smart"` got its own frame back and a smart client could inject cam-labelled traffic. Routing now follows the connection's registered side.
+- Toy teardown could call `remove_toy()` on a destroyed manager when a SimpleBLE disconnect callback arrived late. Callbacks now hold a weak lifetime token and become no-ops after destruction; `~ToyManager`, `~ConnectServer` and module shutdown no longer let `join()` throw out of a destructor.
+- `connected_count()` counted registry entries, briefly contradicting `/GetToys` and the dock while a toy was still connecting.
+- Connect-PC could not be restarted after `stop()` (the io_context was never reset), and the dock's alive check could be fooled by a reload reusing the freed manager's address; both compare against a fresh generation/state now.
+- `install.sh` now keeps the previous `.so` as `.so.bak` before overwriting, cleans up its temp build dir on SIGINT/SIGTERM, and rejects a relative or `/` `OBS_PLUGIN_DIR`.
+
+### Added
+- Hostile-input fuzzers for the relay (`tests/fuzz_relay.py`) and the control endpoint (`tests/connect_fuzz.py`), a real-OBS end-to-end relay smoke, an OBS soak harness (RSS/fd/thread slopes), and regression matrices for the depth gate, the level clamp and 202 routing.
+
 ## [1.2.9] - 2026-12-03
 
 ### Changed

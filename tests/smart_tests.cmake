@@ -31,7 +31,7 @@ add_test(
 )
 set_tests_properties(fuzz_relay PROPERTIES
   SKIP_RETURN_CODE 77
-  TIMEOUT 120
+  TIMEOUT 300
 )
 
 # Regression matrix: depth-gate false positives and 202 routing by the

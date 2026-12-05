@@ -6,6 +6,7 @@
 #include "smart_server.hpp"
 #include "toy_ble.hpp"
 
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -93,6 +94,11 @@ std::atomic<bool> g_unloading{false};
 // module reload it is already true, and it never re-fires — so the load
 // path must create the dock itself instead of waiting for the event.
 std::atomic<bool> g_frontend_ready{false};
+// Incremented on every obs_module_load. A dock captures the value live at
+// creation; a reload bumps it, so a stale widget (whose deletion the
+// frontend may defer) stays inert even when the allocator hands the new
+// ToyManager the same address the old one had.
+std::atomic<unsigned long long> g_load_generation{0};
 
 // Docks must be created on the UI thread once the frontend is up; the
 // frontend owns (and destroys) the widget itself. Safe to call from the
@@ -102,14 +108,17 @@ void try_add_dock()
 	if (g_dock_added || !g_toys || !g_connectpc)
 		return;
 	// alive() token: the dock survives teardown deletion (the frontend
-	// may defer it) and a reload swaps g_toys for a fresh instance —
-	// comparing the captured pointer against the live one makes a stale
-	// widget permanently inert, whatever order events arrive in.
+	// may defer it) and a reload swaps g_toys for a fresh instance. The
+	// load generation catches a reload even when make_unique reuses the
+	// freed manager's address, which a pointer comparison alone misses.
 	auto *my_toys = g_toys.get();
+	const auto my_generation = g_load_generation.load();
 	auto *dock = new LovenseDock(
 		my_toys,
-		[my_toys] {
-			return !g_unloading.load() && g_toys.get() == my_toys;
+		[my_toys, my_generation] {
+			return !g_unloading.load() &&
+			       g_load_generation.load() == my_generation &&
+			       g_toys.get() == my_toys;
 		},
 		[] { return g_relay_bound.load(); },
 		[] { return g_connectpc != nullptr; });
@@ -182,6 +191,8 @@ bool obs_module_load(void)
 		// the previous unload set this; without the reset the reloaded
 		// dock's alive() guard would stay dead forever.
 		g_unloading = false;
+		// Kill any dock the frontend still holds from the previous load.
+		++g_load_generation;
 		auto endpoint = std::make_unique<EndpointServer>();
 		smart::Server::Config config;
 		config.app_name = "OBS-local-lovense-endpoint";

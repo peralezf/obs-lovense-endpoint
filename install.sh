@@ -54,6 +54,18 @@ for command_name in ldd nm python3; do
 done
 
 plugin_dir="${OBS_PLUGIN_DIR:-${HOME:?HOME must be set}/.config/obs-studio/plugins/${plugin_id}}"
+case "$plugin_dir" in
+	/*) ;;
+	*)
+		printf 'Error: OBS_PLUGIN_DIR must be an absolute path: %s\n' "$plugin_dir" >&2
+		exit 2
+		;;
+esac
+if [[ "$plugin_dir" == "/" ]]; then
+	printf 'Error: refusing to install into /\n' >&2
+	exit 2
+fi
+
 jobs="${BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2')}"
 if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
 	printf 'Error: BUILD_JOBS must be a positive integer.\n' >&2
@@ -61,12 +73,28 @@ if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 build_dir="$(mktemp -d "${TMPDIR:-/tmp}/${plugin_id}.build.XXXXXXXX")"
+# The signal traps matter: an EXIT-only trap does not run on SIGTERM, which
+# left a full build tree behind every time a CI/caller killed the build.
 trap 'rm -rf -- "$build_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 printf 'Configuring %s...\n' "$plugin_id"
 cmake -S "$source_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release
 printf 'Building %s...\n' "$plugin_id"
 cmake --build "$build_dir" --target obs-lovense-endpoint --parallel "$jobs"
+
+# Keep the previous module before overwriting it. cmake --install replaces
+# the file in place, and this is the only copy the running OBS loaded.
+previous_so="$plugin_dir/bin/64bit/obs-lovense-endpoint.so"
+if [[ -s "$previous_so" ]]; then
+	if cp -p -- "$previous_so" "$previous_so.bak"; then
+		printf 'Backed up previous module to %s\n' "$previous_so.bak"
+	else
+		printf 'Error: could not back up %s\n' "$previous_so" >&2
+		exit 1
+	fi
+fi
 
 printf 'Installing to %s...\n' "$plugin_dir"
 cmake --install "$build_dir" --prefix "$plugin_dir"
