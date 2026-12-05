@@ -33,3 +33,17 @@ set_tests_properties(fuzz_relay PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 120
 )
+
+# Regression matrix: depth-gate false positives and 202 routing by the
+# registered side.
+add_test(
+  NAME regress_relay_gate
+  COMMAND
+    "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_regress_relay_gate.py"
+    "$<TARGET_FILE:smart_test_host>"
+)
+set_tests_properties(regress_relay_gate PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 120
+)

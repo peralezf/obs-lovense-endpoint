@@ -54,4 +54,14 @@ if(Python3_Interpreter_FOUND)
     TIMEOUT 120
     SKIP_RETURN_CODE 77
   )
+  # Regression matrix for the control-link level clamp (v semantics).
+  add_test(NAME regress_ws_v_clamp
+    COMMAND ${Python3_EXECUTABLE}
+      ${PROJECT_SOURCE_DIR}/tests/test_regress_ws_v_clamp.py
+      $<TARGET_FILE:connect_test_host>
+  )
+  set_tests_properties(regress_ws_v_clamp PROPERTIES
+    TIMEOUT 120
+    SKIP_RETURN_CODE 77
+  )
 endif()

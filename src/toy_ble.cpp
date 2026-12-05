@@ -334,8 +334,9 @@ void Toy::shutdown()
 		} catch (...) {
 		}
 	}
-	// Drop the manager callback: it holds a shared_ptr to this Toy, so
-	// without this the Toy (and its exited worker thread) would leak.
+	// Drop the manager callback. It only holds weak references now (the
+	// teardown guard), but clearing it keeps the Toy free of a dangling
+	// manager pointer until its destructor runs.
 	std::lock_guard<std::mutex> lock(mutex_);
 	on_dead_ = nullptr;
 }
