@@ -31,10 +31,10 @@ jobs:
     steps:
       - name: Install base dependencies
         run: |
+          # simde: libobs>=32 CMake config find_dependency(SIMDe); not a runtime dep of obs-studio
           pacman -Syu --noconfirm --needed \
             base-devel cmake git \
             obs-studio \
-            # libobs>=32 CMake config find_dependency(SIMDe); not a runtime dep of obs-studio
             simde \
             openssl boost websocketpp nlohmann-json \
             qt6-base qt6-tools \
