@@ -131,6 +131,18 @@ See [docs/troubleshooting.md](docs/troubleshooting.md) for details.
 
 The plugin and installer were tested with OBS Studio 33.0.0 on Arch Linux. Other distributions need the same development headers and an OBS plugin ABI compatible with their installed runtime. Flatpak OBS is not covered by the default install path or this build.
 
+## Verified working versions
+
+Verified 2026-12-22 on Linux x86_64 (Arch):
+
+| Component | Version | Evidence |
+|---|---|---|
+| Lovense Cam browser extension | **31.6.9** (current published `lovense_cam.zip`) | Protocol-compatible: the Connect-PC handlers in this plugin were captured from extension v31.6.9 (see `src/connect_protocol.hpp`), the 105 hello replay is proven against a live Cam extension capture, and the origin gate accepts the unpacked extension's `chrome-extension://` origin. Compatibility is established at the protocol level; no browser on the verified machines currently has the extension installed. |
+| obs-lovense-endpoint | 1.2.10 | Deployed build; `ctest` 10/10 (9 passed, `obs_load_smoke` skipped outside a running OBS) after a clean reconfigure. |
+| OBS Studio / libobs | 33.0.0 (deployment host), 33.0.3 (build host) | `libobs` CMake package version on each host. |
+| Qt | 6.12 (`qt6-base` 6.12.0 / 6.12.1) | Dock widget toolkit. |
+| Toolchain | GCC 16.2.1, CMake 4.5.1 | Build host. |
+
 ## Credentials and network scope
 
 The repository contains no account tokens, OBS WebSocket passwords, API credentials, or user configuration. The fixed SmartCam AES key and IV in `src/lovense_websocket_common.hpp` are protocol-compatibility constants required to decode SmartCam frames; they are not personal account credentials. The endpoint itself makes no cloud requests and logs connection status without logging message payloads.
