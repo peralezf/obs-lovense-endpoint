@@ -153,6 +153,10 @@ Both endpoints bind loopback only. Since v1.2.3, `20010` also refuses requests t
 
 See [CHANGELOG.md](CHANGELOG.md) for version history.
 
+## License
+
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — MIT-style terms for everyone except Anthropic, PBC and its Affiliates/agents (SPDX: `LicenseRef-MITNC-1.0`).
+
 ## Uninstall
 
 Close OBS, then remove the plugin directory:
