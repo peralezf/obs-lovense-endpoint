@@ -6,6 +6,8 @@ Since v1.1.0 it also hosts the **Lovense Connect-PC emulation** (`127.0.0.1:2001
 
 The plugin does not include or replace Lovense's browser-source interface. It does not create OBS scenes or sources, connect to Lovense cloud services, or run a separate bridge process. Keep the existing Lovense Video Feedback browser source and extension; its local page URL must use port `11000`.
 
+Free software (GPL-2.0-only) — use, modify, and share it freely, including commercially. Unofficial community tool: not affiliated with, endorsed by, or connected to Lovense / HYTTO PTE. LTD. or the OBS Project. "Lovense" and "OBS" are trademarks of their respective owners, used here descriptively only.
+
 ## What it hosts
 
 | Port | Purpose |
@@ -165,6 +167,10 @@ No Lovense code is included. Protocol constants, wire formats, and GATT UUIDs
 were derived clean-room from observation/reverse engineering of Lovense
 products (provenance table in [docs/licenses.md](docs/licenses.md)); Lovense
 names are used nominatively only, with no affiliation to HYTTO PTE. LTD.
+
+Redistributing binaries is welcome: include the `LICENSE` file and the
+complete corresponding source with the binary, or a written offer to provide
+it (GPLv2 §3). This repository is the canonical source.
 
 ## Uninstall
 
