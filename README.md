@@ -155,7 +155,12 @@ See [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ## License
 
-Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — MIT-style terms for everyone except Anthropic, PBC and its Affiliates/agents (SPDX: `LicenseRef-MITNC-1.0`).
+Source is released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — MIT-style terms for everyone except Anthropic, PBC and its Affiliates/agents (SPDX: `LicenseRef-MITNC-1.0`).
+
+Two caveats, detailed in [docs/licenses.md](docs/licenses.md):
+
+- **Compiled plugin is GPL-2.0-only in practice**: it links libobs (GPL-2.0), so binary redistribution carries GPL terms regardless of the source license.
+- **No Lovense code is included.** Protocol constants, wire formats, and GATT UUIDs were derived clean-room from observation/reverse engineering of Lovense products (see the provenance table there); Lovense names are used nominatively only.
 
 ## Uninstall
 
