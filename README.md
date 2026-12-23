@@ -155,12 +155,16 @@ See [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ## License
 
-Source is released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — MIT-style terms for everyone except Anthropic, PBC and its Affiliates/agents (SPDX: `LicenseRef-MITNC-1.0`).
+This project is free software released under the **GNU General Public License
+Version 2 only** (SPDX: `GPL-2.0-only`) — see [LICENSE](LICENSE).
 
-Two caveats, detailed in [docs/licenses.md](docs/licenses.md):
+Why GPLv2: the plugin links libobs and obs-frontend-api, which are GPL-2.0-only,
+so the combined work — source and compiled plugin alike — must be GPLv2-only.
 
-- **Compiled plugin is GPL-2.0-only in practice**: it links libobs (GPL-2.0), so binary redistribution carries GPL terms regardless of the source license.
-- **No Lovense code is included.** Protocol constants, wire formats, and GATT UUIDs were derived clean-room from observation/reverse engineering of Lovense products (see the provenance table there); Lovense names are used nominatively only.
+No Lovense code is included. Protocol constants, wire formats, and GATT UUIDs
+were derived clean-room from observation/reverse engineering of Lovense
+products (provenance table in [docs/licenses.md](docs/licenses.md)); Lovense
+names are used nominatively only, with no affiliation to HYTTO PTE. LTD.
 
 ## Uninstall
 

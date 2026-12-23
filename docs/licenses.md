@@ -1,22 +1,23 @@
 # License scoping
 
 What license applies to what in this repository, and where Lovense-proprietary
-material touches the code. Compiled 2026-12-22.
+material touches the code. Compiled 2026-12-22; relicensed MITNC-1.0 →
+GPL-2.0-only the same day (rationale in §3).
 
 ## Summary
 
 | Layer | License | Notes |
 |---|---|---|
-| All code, tests, scripts, docs in this repo | **MITNC-1.0** (`LicenseRef-MITNC-1.0`) | [LICENSE](../LICENSE) |
-| Compiled plugin (`obs-lovense-endpoint.so`) when distributed | **GPL-2.0-only** | Forced by linking libobs; see §3 |
+| All code, tests, scripts, docs in this repo | **GPL-2.0-only** | [LICENSE](../LICENSE) |
+| Compiled plugin (`obs-lovense-endpoint.so`) | **GPL-2.0-only** | Consistent with source; forced by libobs (§3) |
 | Lovense-derived protocol constants & wire formats | No code copied; provenance documented in §2 | Clean-room, verified |
 | Build/runtime dependencies | Various OSS licenses (§4) | None vendored except SimpleBLE at build time |
 
-## 1. Our code — MITNC-1.0
+## 1. Our code — GPL-2.0-only
 
 Everything under `src/`, `tests/`, `docs/`, plus `CMakeLists.txt`, `install.sh`,
 `obs.json`, and this documentation is original work, copyright (c) 2026 Farida,
-released under the MIT + NO CLAUDE License (MITNC-1.0).
+released under the GNU General Public License Version 2 only.
 
 Verification (2026-12-22): no line of source in `src/` is shared with the
 proprietary Lovense Toolset sources or the `lovense-relay-server` tree —
@@ -50,23 +51,25 @@ Context on the upstream material this repo deliberately does **not** contain:
   This project is unaffiliated with Lovense/Hytto and uses the names only
   nominatively (to describe what it inter-operates with).
 
-MITNC-1.0 does not grant any right in Lovense's trademarks, protocols'
+GPLv2 does not grant any right in Lovense's trademarks, protocols'
 expression, or binaries; it covers only this repo's own work.
 
-## 3. GPL-2.0 overlay on the compiled plugin
+## 3. Why GPL-2.0-only (relicensing history)
 
 `obs-lovense-endpoint.so` links **libobs** and **obs-frontend-api**
 (GPL-2.0-only, as shipped in the Arch `obs-studio` package) and Qt6. A binary
-linking GPL code is a combined work, so **distributing the compiled plugin
-obligates GPLv2-only terms for the whole binary**, regardless of the MITNC
-source license. Practical consequences:
+linking GPL code is a combined work, so distributing the compiled plugin
+obligates GPLv2-only terms for the whole binary. The repo was briefly tagged
+MITNC-1.0 (commit `be38b11`), but that left a source/binary mismatch and its
+Excluded-Party clause would be an invalid "further restriction" under GPL §6
+for any code that is a libobs derivative. The repo is therefore relicensed
+**GPL-2.0-only in its entirety** (this commit). Consequences:
 
-- Source consumers get MITNC-1.0 (§1).
-- Binary redistribution (e.g. the release zip in this repo) must carry the
-  GPL-2.0 license text and full corresponding-source offer.
-- If strict compliance is desired, either ship binaries as GPLv2-only with the
-  upstream source, or relicense the repo GPLv2-only. *(Open decision — the
-  repo currently claims MITNC only.)*
+- Source and binaries carry one license: GPLv2-only.
+- Binary redistribution (e.g. the release zip in this repo) should ship the
+  GPL-2.0 text and a corresponding-source offer (this repo or a URL to it).
+- Qt6 stays LGPL-3.0-compatible because it is dynamically linked (§4).
+- Copyright remains (c) 2026 Farida; no CLA or contributor licenses apply.
 
 ## 4. Third-party dependencies
 
@@ -88,7 +91,9 @@ redistributes it.
 
 ## 5. Bundled archives
 
-- `lofl.zip` — this project's own v1.0.0 source snapshot (pre-split). MITNC-1.0.
-- `lofl-linux-x86_64-obs-33.0.1.zip` — this project's own binary release.
-  Subject to §3 (GPL-2.0-only when distributed). Note: committing build
-  artifacts to git is a hygiene issue independent of licensing.
+- `lofl.zip` — this project's own v1.0.0 source snapshot (pre-split).
+  Distributed under the repo license (GPL-2.0-only from this commit onward).
+- `lofl-linux-x86_64-obs-33.0.1.zip` — this project's own binary release,
+  predating the relicense; redistribute it only under GPLv2-only terms with a
+  corresponding-source offer. Note: committing build artifacts to git is a
+  hygiene issue independent of licensing.
